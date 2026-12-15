@@ -1,53 +1,54 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
-//  Pawn compiler - Recursive descend expresion parser
 //
-//  Copyright (c) ITB CompuPhase, 1997-2005
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
-//
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
-//
-//  Version: $Id$
+// Copyright (c) 2024-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2005
+
+#include "array-helpers.h"
 
 #include <amtl/am-maybe.h>
+#include <amtl/am-raii.h>
 #include <amtl/am-utility.h>
-#include "array-helpers.h"
 #include "errors.h"
+#include "ir-node.h"
 #include "lexer-inl.h"
 #include "semantics.h"
 #include "symbols.h"
-#include "type-checker.h"
 
-class ArraySizeResolver
+namespace sp {
+namespace cc {
+
+static bool HasDynamicSizeofExpr(Expr* expr) {
+    if (expr->is(ExprKind::SizeofExpr))
+        return true;
+    if (auto bin = expr->as<BinaryExpr>())
+        return HasDynamicSizeofExpr(bin->left()) || HasDynamicSizeofExpr(bin->right());
+    if (auto unary = expr->as<UnaryExpr>())
+        return HasDynamicSizeofExpr(unary->expr());
+    return false;
+}
+
+class ArrayTypeResolver
 {
   public:
-    ArraySizeResolver(Semantics* sema, VarDecl* decl);
-    ArraySizeResolver(Semantics* sema, const token_pos_t& pos, typeinfo_t* type, int vclass);
+    ArrayTypeResolver(Semantics* sema, VarDeclBase* decl);
+    ArrayTypeResolver(Semantics* sema, const token_pos_t& pos, typeinfo_t* type, int vclass);
 
-    void Resolve();
+    bool Resolve();
 
   private:
+    bool ResolveSize();
     bool ResolveDimExprs();
-    void PrepareDimArray();
-    void ResolveRank(int rank, Expr* init);
+    void ResolveRank(size_t rank, Expr* init);
     void SetRankSize(Expr* expr, int rank, int size);
-    bool ResolveDimExpr(Expr* expr, value* v);
+    ir::Value* ResolveDimExpr(Expr* expr);
 
   private:
     Semantics* sema_;
+    TypeManager* types_;
     const token_pos_t& pos_;
+    VarDeclBase* decl_ = nullptr;
     typeinfo_t* type_;
     Expr* initializer_;
     std::vector<int> computed_;
@@ -59,36 +60,93 @@ class ArraySizeResolver
 static constexpr int kSizeUnknown = -1;
 static constexpr int kSizeIndeterminate = -2;
 
-ArraySizeResolver::ArraySizeResolver(Semantics* sema, VarDecl* decl)
+// Large flat arrays can cause us to run out of local stack registers. The main
+// motivation of flat arrays is to optimize for small vectors, so this cap is
+// very generous. Once exceeded we fallback to fixed arrays which use a single
+// heap allocation.
+static constexpr int kMaxFlatArrayBytes = 4096;
+
+// Flat arrays store their elements inline without GC tracking, so they
+// can never contain heap items. Otherwise the runtime would miss those
+// references during finalization.
+static bool CanUseFlatArray(Type* element_type, int array_size) {
+    if (element_type->isHeapItem())
+        return false;
+
+    int elt_size;
+    if (int pod_load_size = element_type->podLoadSize(); pod_load_size != -1)
+        elt_size = pod_load_size;
+    else if (element_type->isIntPtr())
+        elt_size = 8;
+    else
+        elt_size = 4;
+    if (!ke::IsUint32MultiplySafe(array_size, elt_size))
+        return false;
+    return uint32_t(array_size) * uint32_t(elt_size) <= uint32_t(kMaxFlatArrayBytes);
+}
+
+ArrayTypeResolver::ArrayTypeResolver(Semantics* sema, VarDeclBase* decl)
   : sema_(sema),
+    types_(sema->cc().types()),
     pos_(decl->pos()),
-    type_(decl->mutable_type()),
+    decl_(decl),
+    type_(decl->mutable_type_info()),
     initializer_(decl->init_rhs()),
-    computed_(type_->dim.size()),
+    computed_(type_->dim_exprs.size()),
     vclass_(decl->vclass()),
     es_(nullptr)
 {
-    Type* type = gTypes.find(type_->semantic_tag());
+    Type* type = type_->type;
     if (type->isEnumStruct())
         es_ = type;
 }
 
-ArraySizeResolver::ArraySizeResolver(Semantics* sema, const token_pos_t& pos, typeinfo_t* type,
+ArrayTypeResolver::ArrayTypeResolver(Semantics* sema, const token_pos_t& pos, typeinfo_t* type,
                                      int vclass)
   : sema_(sema),
     pos_(pos),
     type_(type),
     initializer_(nullptr),
-    computed_(type_->dim.size()),
+    computed_(type_->dim_exprs.size()),
     vclass_(vclass)
 {
 }
 
-void
-ArraySizeResolver::Resolve()
-{
-    assert(type_->ident == iARRAY);
-    assert(type_->has_postdims);
+bool ArrayTypeResolver::Resolve() {
+    bool resolved_size = ResolveSize();
+
+    assert(!type_->resolved_array);
+
+    if (type_->type->isVoid()) {
+        report(pos_, 145);
+        return false;
+    }
+
+    for (size_t i = 0; i < computed_.size(); i++) {
+        if (computed_[i] < 0) {
+            assert(!resolved_size);
+            computed_[i] = 0;
+        }
+    }
+
+    // Always build a Type, so we don't have a null type lying around.
+    auto types = CompileContext::get().types();
+    if (computed_.size() == 1) {
+        if (computed_[0] > 0 && CanUseFlatArray(type_->type, computed_[0]))
+            type_->type = types->defineFlatArray(type_->type, computed_[0]);
+        else
+            type_->type = types->defineArray(type_->type, computed_[0]);
+    } else {
+        type_->type = types->defineArray(type_->type, computed_.data(), (int)computed_.size());
+    }
+    type_->resolved_array = true;
+    return resolved_size;
+}
+
+
+bool ArrayTypeResolver::ResolveSize() {
+    if (!type_->has_postdims)
+        return true;
 
     // If the array has old-style dimensions, we analyze them now. This is
     // technically a violation of the normal parsing order. The experimental
@@ -99,14 +157,12 @@ ArraySizeResolver::Resolve()
     // all usable symbols are already entered, and their types will not
     // change between binding and later analysis.
     if (!ResolveDimExprs())
-        return;
+        return false;
 
-    PrepareDimArray();
-
-    // If the array was converted to an iREFARRAY, we can skip everything
-    // else because the initializer cannot be used for computing a size.
-    if (type_->ident == iREFARRAY)
-        return;
+    // If this is an implicit dynamic array (old syntax), the initializer
+    // cannot be used for computing a size.
+    if (decl_ && decl_->implicit_dynamic_array())
+        return true;
 
     // Traverse the initializer if present. For arguments, initializers
     // don't participate in determining the fixed size.
@@ -116,20 +172,21 @@ ArraySizeResolver::Resolve()
         // If we hit errors resolving the type, don't bother using any values
         // we computed along the way.
         if (!errors_.ok())
-            return;
+            return false;
     }
 
     // Any kind of indeterminate status gets forced back to 0. Semantic
     // analysis will catch type or other size errors in the initializer.
     bool indeterminate = false;
-    for (int i = 0; i < type_->numdim(); i++) {
-        if (type_->dim[i])
+    for (size_t i = 0; i < type_->dim_exprs.size(); i++) {
+        if (type_->dim_exprs[i])
             continue;
 
-        if (computed_[i] >= 0)
-            type_->dim[i] = computed_[i];
-        else if (i != type_->numdim() - 1)
-            indeterminate = true;
+        if (computed_[i] < 0) {
+            if (i != type_->dim_exprs.size() - 1)
+                indeterminate = true;
+            computed_[i] = 0;
+        }
     }
 
     // If the declaration is new-style, like:
@@ -145,52 +202,25 @@ ArraySizeResolver::Resolve()
     // technical reason with our new array code to not support indeterminism.
     // But for now, we retain the old error.
     if (type_->is_new && indeterminate) {
-        if (vclass_ == sARGUMENT && type_->dim[type_->numdim() - 1]) {
+        if (vclass_ == sARGUMENT && type_->dim_exprs.back()) {
             // As noted in ResolveDimExprs, we allow this for arguments as long
             // as the last dimension is filled.
         } else if (vclass_ == sLOCAL) {
-            error(pos_, 159);
+            report(pos_, 159);
+            return false;
         } else {
-            error(pos_, 183);
+            report(pos_, 183);
+            return false;
         }
     }
+    return true;
 }
 
 void
-ArraySizeResolver::PrepareDimArray()
+ArrayTypeResolver::ResolveRank(size_t rank, Expr* init)
 {
-    for (int i = 0; i < type_->numdim(); i++) {
-        if (type_->dim[i] != 0) {
-            computed_[i] = type_->dim[i];
-        } else {
-            // If we're an iARRAY, we need an initializer and this will be
-            // checked later during size resolution. If we're an iREFARRAY,
-            // it means an ambiguous old-style array like:
-            //     new x[y][3];
-            //
-            // In this case, we'll verify that no initializer exists later
-            // during semantic analysis.
-            //
-            // In both cases, we don't need to check anything here. For non-
-            // local cases like global/static variables, arguments, or enum
-            // fields, we'd have errored in ResolveDimExprs().
-            computed_[i] = kSizeUnknown;
-        }
-    }
-}
-
-void
-ArraySizeResolver::ResolveRank(int rank, Expr* init)
-{
-    if (es_ && type_->is_implicit_dim(rank)) {
-        // Enum struct assignments are validated later - the size of the last
-        // rank is fixed by the compiler.
-        assert(type_->dim[rank] > 0);
-        return;
-    }
-
     if (StringExpr* expr = init->as<StringExpr>()) {
-        if (rank != type_->numdim() - 1) {
+        if (rank != computed_.size() - 1) {
             // This is an error, but we'll let it get reported during semantic
             // analysis.
             return;
@@ -206,8 +236,13 @@ ArraySizeResolver::ResolveRank(int rank, Expr* init)
         return;
     }
 
-    if (!type_->dim[rank] && expr->ellipses())
-        error(expr->pos(), 41);
+    // This happens with structs. Don't bother checking for a struct though.
+    // Just continue and let a later pass figure out if there's an error.
+    if (rank >= computed_.size())
+        return;
+
+    if (!type_->dim_exprs[rank] && expr->ellipses())
+        report(expr->pos(), 41);
 
     SetRankSize(expr, rank, expr->exprs().size());
 
@@ -216,7 +251,7 @@ ArraySizeResolver::ResolveRank(int rank, Expr* init)
 }
 
 void
-ArraySizeResolver::SetRankSize(Expr* expr, int rank, int size)
+ArrayTypeResolver::SetRankSize(Expr* expr, int rank, int size)
 {
     if (computed_[rank] == kSizeUnknown) {
         computed_[rank] = size;
@@ -225,29 +260,23 @@ ArraySizeResolver::SetRankSize(Expr* expr, int rank, int size)
     if (computed_[rank] == size)
         return;
 
-    if (rank == type_->numdim() - 1) {
+    if (rank == static_cast<int>(computed_.size()) - 1) {
         // The final rank is allowed to vary as long as the size was not
         // explicitly specified. If it was specified, we'll error during
         // semantic analysis, so there's no need to handle it now.
-        if (!type_->dim[rank])
+        if (!type_->dim_exprs[rank])
             computed_[rank] = kSizeIndeterminate;
     } else if (computed_[rank] > 0) {
         // Intermediate ranks must not vary in size.
-        error(expr->pos(), 47);
+        report(expr->pos(), 47);
         computed_[rank] = kSizeIndeterminate;
     }
 }
 
-bool
-ArraySizeResolver::ResolveDimExprs()
-{
-    for (int i = 0; i < type_->numdim(); i++) {
-        Expr* expr = type_->get_dim_expr(i);
+bool ArrayTypeResolver::ResolveDimExprs() {
+    for (size_t i = 0; i < type_->dim_exprs.size(); i++) {
+        Expr* expr = type_->dim_exprs[i];
         if (!expr) {
-            // If we implicitly added a final dim, skip it here.
-            if (type_->is_implicit_dim(i))
-                continue;
-
             // We allow something like:
             //    f(const String:blah[])
             //
@@ -263,70 +292,84 @@ ArraySizeResolver::ResolveDimExprs()
             //
             // And this seems like a perfectly valid thing to want (a dynamic
             // array of fixed-size arrays).
-            if (i == type_->numdim() - 1 && vclass_ == sARGUMENT && type_->is_new) {
-                error(pos_, 183);
+            if (i == type_->dim_exprs.size() - 1 && vclass_ == sARGUMENT && type_->is_new) {
+                report(pos_, 183);
                 return false;
             }
 
             // Enum fields must always be fixed size.
             if (vclass_ == sENUMFIELD) {
-                error(pos_, 183);
+                report(pos_, 183);
                 return false;
             }
+
+            // If we're an array, we need an initializer and this will be
+            // checked later during size resolution. If we're an iREFARRAY,
+            // it means an ambiguous old-style array like:
+            //     new x[y][3];
+            //
+            // In this case, we'll verify that no initializer exists later
+            // during semantic analysis.
+            //
+            // In both cases, we don't need to check anything here. For non-
+            // local cases like global/static variables, arguments, or enum
+            // fields, we'd have errored in ResolveDimExprs().
+            computed_[i] = kSizeUnknown;
             continue;
         }
 
-        assert(!type_->is_implicit_dim(i));
-
-        value v;
-        if (!ResolveDimExpr(expr, &v))
+        ir::Value* dim = ResolveDimExpr(expr);
+        if (!dim)
             return false;
 
-        if (!is_valid_index_tag(v.tag)) {
-            error(expr->pos(), 77, gTypes.find(v.tag)->prettyName());
+        QualType v = dim->qual_type();
+        if (!IsValidIndexType(*v)) {
+            report(expr->pos(), 77) << *v;
             return false;
         }
 
-        if (v.ident != iCONSTEXPR) {
+        if (!dim->is(IrKind::Constant)) {
             // Non-constant expressions in postdims is illegal for transitional
             // syntax:
             //     int blah[y];
             //              ^-- no
             if (type_->is_new) {
-                error(expr->pos(), 161, type_to_name(type_->tag()));
-                return false;
+                if (HasDynamicSizeofExpr(expr)) {
+                    // This is support for backwards compatibility with plugins that make a declaration like:
+                    // any data[sizeof(x)];
+                    report(expr->pos(), 254);
+                } else {
+                    report(expr->pos(), 161) << type_->type;
+                    return false;
+                }
             }
 
             // Old-style dynamic arrays are only allowed in local scope.
             if (vclass_ != sLOCAL) {
-                error(expr->pos(), 162);
+                report(expr->pos(), 162);
                 return false;
             }
-            assert(type_->dim[i] == 0);
+            computed_[i] = 0;
 
-            // The array type must automatically become iREFARRAY.
-            type_->ident = iREFARRAY;
-        } else if (IsLegacyEnumTag(sema_->current_scope(), v.tag) && v.sym && !v.sym->parent()) {
-            error(expr->pos(), 153);
-            return false;
+            // sLOCAL guarantees we have a decl.
+            decl_->set_implicit_dynamic_array();
         } else {
             // Constant must be > 0.
-            if (v.constval <= 0) {
-                error(expr->pos(), 9);
+            cell dim_value = dim->to<ir::Constant>()->get_i32();
+            if (dim_value <= 0) {
+                report(expr->pos(), 9);
                 return false;
             }
-            type_->dim[i] = v.constval;
+            computed_[i] = dim_value;
         }
     }
     return true;
 }
 
-bool
-ArraySizeResolver::ResolveDimExpr(Expr* expr, value* v)
-{
+ir::Value* ArrayTypeResolver::ResolveDimExpr(Expr* expr) {
     auto& sc = *sema_->context();
     if (!expr->Bind(sc))
-        return false;
+        return nullptr;
 
     if (auto sym_expr = expr->as<SymbolExpr>()) {
         // Special case this:
@@ -334,264 +377,347 @@ ArraySizeResolver::ResolveDimExpr(Expr* expr, value* v)
         //   int blah[X];
         //
         // For backward compatibility with a huge number of plugins.
-        auto sym = sym_expr->sym();
-        auto type = gTypes.find(sym->tag);
-        if (sym->enumroot && !type->asEnumStruct() && sym->ident == iCONSTEXPR) {
-            *v = {};
-            v->ident = iCONSTEXPR;
-            v->constval = sym->addr();
-            return true;
+        auto decl = sym_expr->decl();
+        if (auto ed = decl->as<EnumDecl>()) {
+            auto type = sc.cc().types()->type_int();
+            return new ir::Constant(expr, ConstVal(type, ed->array_size()));
         }
     }
 
-    if (!sema_->CheckExpr(expr))
-        return false;
-
-    *v = expr->val();
-    return true;
+    return sema_->CheckExpr(expr);
 }
 
-void
-ResolveArraySize(Semantics* sema, VarDecl* decl)
-{
-    assert(decl->type().ident == iARRAY);
-
-    ArraySizeResolver resolver(sema, decl);
-    resolver.Resolve();
+bool ResolveArrayType(Semantics* sema, VarDeclBase* decl) {
+    ArrayTypeResolver resolver(sema, decl);
+    return resolver.Resolve();
 }
 
-void
-ResolveArraySize(Semantics* sema, const token_pos_t& pos, typeinfo_t* type, int vclass)
-{
-    assert(type->ident == iARRAY);
-
-    ArraySizeResolver resolver(sema, pos, type, vclass);
-    resolver.Resolve();
+bool ResolveArrayType(Semantics* sema, const token_pos_t& pos, typeinfo_t* type, int vclass) {
+    ArrayTypeResolver resolver(sema, pos, type, vclass);
+    return resolver.Resolve();
 }
 
-class FixedArrayValidator final
+class ArrayValidator final
 {
   public:
-    FixedArrayValidator(Semantics* sema, VarDecl* decl)
+    ArrayValidator(Semantics* sema, VarDeclBase* decl)
       : sema_(sema),
+        types_(sema->cc().types()),
         decl_(decl),
         pos_(decl->pos()),
         init_(decl->init_rhs()),
-        type_(decl->type()),
-        es_(nullptr)
+        type_(decl->type())
     {
     }
 
-    FixedArrayValidator(Semantics* sema, const typeinfo_t& type, Expr* init)
+    ArrayValidator(Semantics* sema, const typeinfo_t& type, Expr* init)
       : sema_(sema),
+        types_(sema->cc().types()),
         decl_(nullptr),
         pos_(init->pos()),
         init_(init),
-        type_(type),
-        es_(nullptr)
+        type_(type.type, type.is_const)
     {}
 
     bool Validate();
 
+    ir::Value* init_ir() const { return init_ir_; }
+
   private:
-    bool ValidateRank(int rank, Expr* init);
-    bool ValidateEnumStruct(Expr* init);
+    bool ValidateInitializer();
+    bool ValidateDynamicArrayInitializer();
+    bool ValidateFixedArrayInitializer();
+    bool CanCopyInitialize() const;
+    ir::Value* ValidateRank(ArrayType* rank, Expr* init);
     bool AddCells(size_t ncells);
-    bool CheckArgument(Expr* init);
+    bool CheckArgument(SymbolExpr* init);
 
   private:
     Semantics* sema_;
-    VarDecl* decl_;
+    TypeManager* types_;
+    VarDeclBase* decl_;
     token_pos_t pos_;
     Expr* init_;
-    const typeinfo_t& type_;
+    QualType type_;
+    ArrayType* at_;
+    ir::Value* init_ir_ = nullptr;
     unsigned total_cells_ = 0;
-    Type* es_;
 };
 
-bool
-CheckArrayInitialization(Semantics* sema, const typeinfo_t& type, Expr* init)
-{
-    FixedArrayValidator av(sema, type, init);
+bool CheckArrayInitialization(Semantics* sema, const typeinfo_t& type, Expr* init,
+                              ir::Value** out) {
+    ArrayValidator av(sema, type, init);
 
     AutoCountErrors errors;
-    return av.Validate() && errors.ok();
+    if (!av.Validate() && errors.ok())
+        return false;
+
+    *out = av.init_ir();
+    return true;
 }
 
-static constexpr cell kMaxCells = INT_MAX / sizeof(cell);
-
-bool
-FixedArrayValidator::Validate()
-{
-    Type* type = gTypes.find(type_.semantic_tag());
-    if (type->isEnumStruct())
-        es_ = type;
+bool ArrayValidator::Validate() {
+    at_ = type_->as<ArrayType>();
 
     if (init_) {
-        if (decl_ && decl_->vclass() == sARGUMENT)
-            return CheckArgument(init_);
-        if (!ValidateRank(0, init_))
+        if (!ValidateInitializer())
             return false;
         return true;
     }
+    if (!at_)
+        return true;
 
-    for (int i = 0; i < type_.numdim(); i++) {
-        if (!type_.dim[i] && decl_ && decl_->vclass() != sARGUMENT) {
-            error(decl_->pos(), 46, decl_->name()->chars());
+    // The array has no initializer, which means it was declared as a fixed
+    // size array.
+    auto iter = at_;
+    do {
+        if (iter->is_flat() && !iter->size() && decl_ && decl_->vclass() != sARGUMENT) {
+            report(decl_->pos(), 46) << decl_->name();
             return true;
         }
-    }
+        iter = iter->inner()->as<ArrayType>();
+    } while (iter);
 
+    // Check that the declared size does not overflow when multiplied by
+    // sizeof(cell_t).
+    //
     // Quick, non-recursive computation. For example take [3][4][5]:
     //   3 + (3 * 4) + (3 * 4 * 5)
     //
     // The calculation is not simply 3*4*5 because of indirection vectors.
     unsigned last_size = 1;
-    for (int i = 0; i < type_.numdim(); i++) {
-        if (!type_.dim[i])
+
+    iter = at_;
+    do {
+        if (!iter->size())
             break;
-        if (!ke::IsUintMultiplySafe<uint32_t>(last_size, type_.dim[i])) {
-            error(pos_, 52);
+        if (!ke::IsUintMultiplySafe<uint32_t>(last_size, iter->size())) {
+            report(pos_, 52);
             return false;
         }
-        last_size *= type_.dim[i];
+        last_size *= iter->size();
         if (last_size >= kMaxCells) {
-            error(pos_, 52);
+            report(pos_, 52);
             return false;
         }
         if (!AddCells(last_size))
             return false;
-    }
+        iter = iter->inner()->as<ArrayType>();
+    } while (iter);
     return true;
 }
 
-cell
-CalcArraySize(symbol* sym)
-{
-    cell size = 0;
-    cell last_size = 1;
-    symbol* iter = sym;
-    while (iter) {
-        cell length = iter->dim.array.length;
-        assert(length);
-
-        if (!iter->dim.array.level && sym->tag == pc_tag_string)
-            length = char_array_cells(length);
-
-        last_size *= length;
-        size += last_size;
-        iter = iter->array_child();
-    }
-    return size;
-}
-
-bool
-FixedArrayValidator::CheckArgument(Expr* init)
-{
+bool ArrayValidator::ValidateInitializer() {
     // As a special exception, array arguments can be initialized with a global
     // reference.
-    SymbolExpr* expr = init->as<SymbolExpr>();
-    if (!expr)
-        return ValidateRank(0, init);
-
-    symbol* sym = expr->sym();
-    if (!sym) {
-        // This failed to bind, and we're still in the binding phase, so just
-        // return false.
-        return false;
+    if (decl_ && decl_->vclass() == sARGUMENT) {
+        if (auto expr = init_->as<SymbolExpr>())
+            return CheckArgument(expr);
     }
 
-    assert(sym->vclass == sGLOBAL);
+    // Check for dynamic initializers.
+    if (auto ctor = init_->as<NewArrayExpr>()) {
+        auto iter = at_;
+        do {
+            if (iter->size() && !(decl_ && decl_->implicit_dynamic_array())) {
+                report(init_->pos(), 464);
+                return false;
+            }
+            iter = iter->inner()->as<ArrayType>();
+        } while (iter);
 
-    if (sym->ident != iARRAY && sym->ident != iREFARRAY) {
-        error(expr->pos(), 134, type_to_name(type_.tag()), "array");
-        return false;
-    }
-    if (type_.tag() != sym->tag) {
-        error(expr->pos(), 134, type_to_name(type_.tag()), type_to_name(sym->tag));
-        return false;
-    }
-
-    std::vector<int> dim;
-    while (sym) {
-        dim.emplace_back(sym->dim.array.length);
-        sym = sym->array_child();
-    }
-    assert(!sym);
-
-    if (dim.size() != type_.dim.size()) {
-        report(expr->pos(), 19) << type_.numdim() << dim.size();
-        return false;
-    }
-
-    // No more checks needed if we want an iREFARRAY, since iARRAYs convert
-    // implicitly.
-    if (type_.ident == iREFARRAY)
-        return true;
-
-    for (size_t i = 0; i < type_.dim.size(); i++) {
-        if (type_.dim[i] && type_.dim[i] != dim[i]) {
-            error(expr->pos(), 48);
+        ir::Value* na_node = sema_->CheckNewArrayExprForArrayInitializer(ctor);
+        if (!na_node)
             return false;
-        }
+
+        if (!sema_->CheckCoercion(na_node, at_, ctor->type(), CvtContext::Assignment))
+            return false;
+        init_ir_ = na_node;
+        if (decl_)
+            decl_->set_sema_init_rhs(na_node);
+        return true;
     }
+
+    // Fixed-size arrays are values, while dynamic arrays are references. Their
+    // initializers follow different rules.
+    if (!at_->is_fixed())
+        return ValidateDynamicArrayInitializer();
+    return ValidateFixedArrayInitializer();
+}
+
+bool ArrayValidator::ValidateDynamicArrayInitializer() {
+    // We don't allow array exprs to initialize dynamic arrays yet.
+    if (init_->is(ExprKind::ArrayExpr) && decl_ && decl_->vclass() != sARGUMENT) {
+        report(init_->pos(), 160);
+        return false;
+    }
+
+    ir::Value* node = sema_->CheckRvalue(init_, type_);
+    if (!node)
+        return false;
+
+    if (auto lval = node->as<ir::Lvalue>())
+        node = new ir::Rvalue(lval);
+
+    if (!sema_->CheckCoercion(node, at_, node->type(), CvtContext::Assignment))
+        return false;
+
+    // Do not allow assignment of a const array to a non-const array.
+    if (node->qual_type().is_const() && !type_.is_const()) {
+        sema_->ReportConversionDiagnostic(init_->pos(), type_, node->qual_type());
+        return false;
+    }
+
+    init_ir_ = node;
+    if (decl_)
+        decl_->set_sema_init_rhs(node);
     return true;
 }
 
-bool
-FixedArrayValidator::ValidateRank(int rank, Expr* init)
-{
-    if (rank != type_.numdim() - 1) {
+static inline bool IsLiteralInitializer(Expr* node) {
+    switch (node->kind()) {
+        case ExprKind::ArrayExpr:
+        case ExprKind::StringExpr:
+        case ExprKind::StructExpr:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ArrayValidator::ValidateFixedArrayInitializer() {
+    // A non-literal array expression is deep-copied. This is only supported
+    // where the initializer is evaluated in the scope of the declaration.
+    if (!IsLiteralInitializer(init_) && CanCopyInitialize()) {
+        ir::Value* node = sema_->CheckRvalue(init_, type_);
+        if (!node)
+            return false;
+
+        if (node->type()->isArray()) {
+            if (auto lval = node->as<ir::Lvalue>())
+                node = new ir::Rvalue(lval);
+            if (!sema_->CheckCoercion(node, at_, node->type(), CvtContext::Assignment))
+                return false;
+
+            init_ir_ = node;
+            decl_->set_sema_init_rhs(node);
+            return true;
+        }
+    }
+
+    // Literals fall straight through to here; anything else reaching this
+    // point is either the deprecated scalar form ("int x[10] = 0") or an
+    // error. ValidateRank() diagnoses both.
+    init_ir_ = ValidateRank(at_, init_);
+    return !!init_ir_;
+}
+
+bool ArrayValidator::CanCopyInitialize() const {
+    // decl_ is only null when validating inner enum struct initializers.
+    if (!decl_)
+        return false;
+
+    // We exclude arguments since they are handled at callsites, there's no
+    // actual initialization. We also exclude statics, since they're a can
+    // of worms. Their name binding is local, not global. In addition, their
+    // initialization isn't properly ordered with respect to globals, so
+    // copy initialization from another global could break.
+    return decl_->vclass() == sLOCAL || decl_->vclass() == sGLOBAL;
+}
+
+bool ArrayValidator::CheckArgument(SymbolExpr* expr) {
+    Decl* decl = expr->decl();
+    if (!decl)
+        return false;
+
+    VarDecl* var = decl->as<VarDecl>();
+    if (!var)
+        return false;
+
+    assert(var->vclass() == sGLOBAL || var->vclass() == sSTATIC);
+
+    // Since default arguments are not analyzed by standard expression checkers
+    // (such as CheckSymbolExpr), we must explicitly set the variable's semantic
+    // value here. This ensures that the code generator recognizes this SymbolExpr
+    // as an lvalue and correctly emits OP_LOAD_GLB to load the array address/pointer.
+    ir::Value* node = new ir::Variable(expr, var);
+
+    if (!sema_->CheckCoercion(node, type_, var->type(), CvtContext::Argument))
+        return false;
+
+    if (var->type().is_const() && !type_.is_const()) {
+        sema_->ReportConversionDiagnostic(expr->pos(), type_, node->qual_type());
+        return false;
+    }
+
+    if (auto slice = sema_->ParamNeedsSlice(node, at_))
+        node = slice;
+    init_ir_ = node;
+    decl_->set_sema_init_rhs(node);
+
+    return true;
+}
+
+ir::Value* ArrayValidator::ValidateRank(ArrayType* rank, Expr* init) {
+    if (auto next_rank = rank->inner()->as<ArrayType>()) {
         ArrayExpr* array = init->as<ArrayExpr>();
         if (!array) {
-            error(init->pos(), 47);
-            return false;
+            report(init->pos(), 47);
+            return nullptr;
         }
-        if ((cell)array->exprs().size() != type_.dim[rank]) {
-            error(init->pos(), 47);
-            return false;
+        if ((cell)array->exprs().size() != rank->size()) {
+            report(init->pos(), 47);
+            return nullptr;
         }
 
         if (!AddCells(array->exprs().size()))
-            return false;
+            return nullptr;
 
-        for (const auto& expr : array->exprs()) {
-            if (!ValidateRank(rank + 1, expr))
-                return false;
+        std::vector<ir::Value*> elts;
+        for (auto& expr : array->exprs()) {
+            ir::Value* n = ValidateRank(next_rank, expr);
+            if (!n)
+                return nullptr;
+            elts.push_back(n);
         }
-        return true;
-    }
-
-    // If the last rank is an enum struct, we take a separate verification path.
-    if (es_ && type_.is_implicit_dim(rank)) {
-       if (!ValidateEnumStruct(init))
-           return false;
-       if (!AddCells(type_.dim[rank]))
-           return false;
-       return true;
+        return new ir::Array(array, elts, array->ellipses(), rank);
     }
 
     if (StringExpr* str = init->as<StringExpr>()) {
-        if (type_.tag() != pc_tag_string) {
-            error(init->pos(), 134, gTypes.find(pc_tag_string)->prettyName(),
-                  gTypes.find(type_.tag())->prettyName());
-            return false;
+        if (!rank->isCharArray()) {
+            Type* from = types_->defineArray(types_->type_char(),
+                                             (cell)str->text()->length() + 1);
+            report(init->pos(), 134) << from << rank;
+            return nullptr;
         }
 
-        auto cells = char_array_cells(str->text()->length() + 1);
-        if (!AddCells(cells))
-            return false;
+        auto bytes = str->text()->length() + 1;
+        // The string initializer contributes |bytes| char elements.
+        if (!AddCells(bytes))
+            return nullptr;
 
-        if (type_.dim[rank] && cells > type_.dim[rank]) {
-            error(str->pos(), 47);
-            return false;
+        if (rank->size() && bytes > static_cast<size_t>(rank->size())) {
+            report(str->pos(), 47);
+            return nullptr;
         }
-        return true;
+
+        // Pad the string literal up to the requested size. This is normally
+        // not really needed, since most fixed arrays are flat. But if the
+        // array size exceeds the maximum flat size, it becomes heap-allocated,
+        // and the constructed object must be explicitly padded.
+        if (rank->size() && bytes < static_cast<size_t>(rank->size())) {
+            std::string new_str = str->text()->str();
+            new_str.append(static_cast<size_t>(rank->size()) - new_str.length() - 1, '\0');
+            str->set_text(sema_->cc_.atom(new_str));
+        }
+        return new ir::String(str, QualType(rank, type_.is_const()));
     }
 
-    cell rank_size = (type_.tag() == pc_tag_string && type_.dim[rank])
-                     ? char_array_cells(type_.dim[rank])
-                     : type_.dim[rank];
+    // |rank_size| is the declared element count (0 if unbounded). It is used
+    // both to bound the number of initializer elements and to track storage
+    // size for the overflow guard. The compiler reasons in elements, not bytes;
+    // byte layout is the VM's concern, so this is a plain element count.
+    cell rank_size = rank->size();
 
     ArrayExpr* array = init->as<ArrayExpr>();
     if (!array) {
@@ -599,17 +725,18 @@ FixedArrayValidator::ValidateRank(int rank, Expr* init)
         // compatibility:
         //
         //    int x[10] = 0;
-        if (!decl_ || type_.numdim() != 1) {
-            error(init->pos(), 47);
-            return false;
+        if (rank->inner()->isEnumStruct() || !decl_ || at_->inner()->isArray() || !at_->size()) {
+            report(init->pos(), 47);
+            return nullptr;
         }
 
-        if (!sema_->CheckExpr(init))
-            return false;
+        ir::Value* node = sema_->CheckExpr(init);
+        if (!node)
+            return nullptr;
 
-        if (init->val().ident != iCONSTEXPR) {
-            error(init->pos(), 47);
-            return false;
+        if (!node->is(IrKind::Constant)) {
+            report(init->pos(), 47);
+            return nullptr;
         }
 
         report(init->pos(), 241);
@@ -621,136 +748,115 @@ FixedArrayValidator::ValidateRank(int rank, Expr* init)
         decl_->set_init(array);
     }
 
-    if (rank_size && rank_size < (cell)array->exprs().size()) {
-        error(init->pos(), 47);
-        return false;
+    if (auto es = rank->inner()->asEnumStruct()) {
+        std::vector<ir::Value*> elts;
+        for (const auto& expr : array->exprs()) {
+            auto elt_init = expr->as<ArrayExpr>();
+            if (!elt_init) {
+                report(expr->pos(), 47);
+                continue;
+            }
+            ir::Value* node = sema_->ValidateEnumStructInitializer(es, elt_init, nullptr);
+            if (!node)
+                continue;
+            elts.push_back(node);
+        }
+        if (elts.size() != array->exprs().size())
+            return nullptr;
+        return new ir::Array(array, elts, array->ellipses(), rank);
     }
 
-    ke::Maybe<cell> prev1, prev2;
-    for (const auto& expr : array->exprs()) {
-        if (!sema_->CheckExpr(expr))
+    if (rank_size) {
+        if (rank_size < (cell)array->exprs().size()) {
+            report(init->pos(), 47);
+            return nullptr;
+        }
+    } else {
+        // There is no actual reason to forbid this, as it works fine in the
+        // current compiler. But we don't want to open any additional cans
+        // of worms yet.
+        if (decl_ && decl_->vclass() != sARGUMENT && !decl_->type_info().has_postdims) {
+            report(init->pos(), 160);
+            return nullptr;
+        }
+    }
+
+    bool prev1 = false, prev2 = false;
+    std::vector<ir::Value*> elts;
+    for (auto& expr : array->exprs()) {
+        ir::Value* n = sema_->CheckExpr(expr);
+        elts.push_back(n);
+        if (!n)
             continue;
 
         AutoErrorPos pos(expr->pos());
 
         if (expr->as<StringExpr>()) {
-            error(47);
+            report(expr, 47);
             continue;
         }
 
-        const auto& v = expr->val();
-        if (v.ident != iCONSTEXPR) {
-            error(8);
+        if (ir::Value* converted = sema_->TryConversion(n, rank->inner(), CvtContext::Assignment))
+            n = converted;
+        elts.back() = n;
+
+        if (!n->is(IrKind::Constant)) {
+            report(expr, 8);
             continue;
         }
-
-        matchtag(type_.tag(), v.tag, MATCHTAG_COERCE);
 
         prev2 = prev1;
-        prev1 = ke::Some(v.constval);
+        prev1 = n->is(IrKind::Constant);
     }
 
     cell ncells = rank_size ? rank_size : array->exprs().size();
     if (!AddCells(ncells))
-        return false;
+        return nullptr;
 
     if (array->ellipses()) {
         if (array->exprs().empty()) {
             // Invalid ellipses, array size unknown.
-            error(array->pos(), 41);
-            return true;
+            report(array->pos(), 41);
+            return nullptr;
         }
-        if (prev1.isValid() && prev2.isValid() && type_.tag()) {
+        if (rank->inner()->isInt64()) {
+            report(array->exprs().back()->pos(), 68) << rank->inner();
+            return nullptr;
+        }
+        if (prev1 && prev2 && !rank->inner()->isInt()) {
             // Unknown stepping type.
-            error(array->exprs().back()->pos(), 68, type_to_name(type_.tag()));
-            return false;
+            report(array->exprs().back()->pos(), 68) << rank->inner();
+            return nullptr;
         }
         if (!rank_size ||
             (rank_size == (cell)array->exprs().size() && !array->synthesized_for_compat()))
         {
             // Initialization data exceeds declared size.
-            error(array->exprs().back()->pos(), 18);
-            return false;
+            report(array->exprs().back()->pos(), 18);
+            return nullptr;
         }
     }
-    return true;
+    return new ir::Array(array, elts, array->ellipses(), rank);
 }
 
-bool
-FixedArrayValidator::ValidateEnumStruct(Expr* init)
-{
-    assert(type_.dim[type_.numdim() - 1] > 0);
-
-    ArrayExpr* array = init->as<ArrayExpr>();
-    if (!array) {
-        error(init->pos(), 47);
-        return false;
-    }
-
-    symbol* esroot = es_->asEnumStruct();
-    auto& field_list = esroot->data()->asEnumStruct()->fields;
-    auto field_iter = field_list.begin();
-
-    for (const auto& expr : array->exprs()) {
-        if (field_iter == field_list.end()) {
-            error(expr->pos(), 91);
-            return false;
-        }
-
-        symbol* field = *field_iter;
-
-        // Advance early so we can use |continue|.
-        field_iter++;
-
-        typeinfo_t type = TypeInfoFromSymbol(field);
-        if (type.ident == iARRAY) {
-            if (!CheckArrayInitialization(sema_, type, expr))
-                continue;
-        } else {
-            AutoErrorPos pos(expr->pos());
-
-            if (!sema_->CheckExpr(expr))
-                continue;
-
-            const auto& v = expr->val();
-            if (v.ident != iCONSTEXPR) {
-                error(8);
-                continue;
-            }
-
-            matchtag(field->x.tags.index, v.tag, MATCHTAG_COERCE | MATCHTAG_ENUM_ASSN);
-        }
-    }
-
-    if (array->ellipses()) {
-        error(array->pos(), 80);
-        return false;
-    }
-    return true;
-}
-
-bool
-FixedArrayValidator::AddCells(size_t ncells)
-{
+bool ArrayValidator::AddCells(size_t ncells) {
     if (!ke::IsUintAddSafe<uint32_t>(total_cells_, ncells)) {
-        error(pos_, 52);
+        report(pos_, 52);
         return false;
     }
 
     total_cells_ += ncells;
     if (total_cells_ >= kMaxCells) {
-        error(pos_, 52);
+        report(pos_, 52);
         return false;
     }
     return true;
 }
 
-bool
-Semantics::AddImplicitDynamicInitializer(VarDecl* decl)
-{
+bool Semantics::AddImplicitDynamicInitializer(VarDeclBase* decl) {
     // Enum structs should be impossible here.
-    typeinfo_t* type = decl->mutable_type();
-    assert(!gTypes.find(type->tag())->asEnumStruct());
+    typeinfo_t* type = decl->mutable_type_info();
+    assert(!type->type->asEnumStruct());
 
     // If any one rank was dynamic, the entire array is considered dynamic. For
     // new-style fixed arrays we've thrown an error at this point. For old
@@ -765,330 +871,68 @@ Semantics::AddImplicitDynamicInitializer(VarDecl* decl)
     TypenameInfo ti = type->ToTypenameInfo();
 
     std::vector<Expr*> exprs;
-    for (int i = 0; i < type->numdim(); i++) {
-        Expr* expr = type->get_dim_expr(i);
+    for (size_t i = 0; i < type->dim_exprs.size(); i++) {
+        Expr* expr = type->dim_exprs[i];
         if (!expr) {
-            error(decl->pos(), 184);
+            report(decl->pos(), 184);
             return false;
         }
         exprs.emplace_back(expr);
     }
 
+    assert(!decl->init_rhs());
+
     auto init = new NewArrayExpr(decl->pos(), ti, exprs);
-    if (!CheckNewArrayExprForArrayInitializer(init))
-        return false;
-    if (!decl->init_rhs())
-        decl->set_init(init);
+    decl->set_init(init);
     if (!decl->autozero())
         init->set_no_autozero();
-
-    // Since we could have added EmitOnlyExprs during analysis, make sure
-    // we don't analyze these again. This is a pretty gross hack we should
-    // look to remove in the future.
-    init->set_analysis_result(true);
     return true;
 }
 
-bool Semantics::CheckArrayDeclaration(VarDecl* decl) {
+bool Semantics::CheckArrayDeclaration(VarDeclBase* decl) {
     AutoCountErrors errors;
-    const auto& type = decl->type();
-    if (type.ident == iARRAY || decl->vclass() == sARGUMENT) {
-        FixedArrayValidator validator(this, decl);
-        if (!validator.Validate() || !errors.ok())
+
+    if (decl->implicit_dynamic_array()) {
+        assert(!decl->init_rhs());
+        if (!AddImplicitDynamicInitializer(decl))
             return false;
-        return true;
     }
 
-    // The array is dynamic, and either a declaration like:
-    //   int[] x
-    //
-    // Or:
-    //   new x[y]
-    assert(type.ident == iREFARRAY);
+    ArrayValidator validator(this, decl);
+    if (!validator.Validate() || !errors.ok())
+        return false;
 
-    Expr* init = decl->init_rhs();
-    if (!init) {
-        if (decl->vclass() == sARGUMENT)
-            return true;
+    if (decl->init()) {
+        assert(validator.init_ir());
+        decl->set_sema_init_rhs(validator.init_ir());
+    }
 
-        if (type.is_new) {
-            error(decl->pos(), 101);
-            return false;
+    // We need an explicit initializer so that EmitArrayCtor() will generate
+    // the appropriate NEWARRAY or NEWBULKARRAY opcode via EmitNewArrayExpr.
+    if (!decl->init_rhs() && decl->vclass() != sARGUMENT) {
+        if (auto array = decl->type()->as<ArrayType>()) {
+            if (!array->is_fixed()) {
+                report(decl->pos(), 478);
+                return false;
+            }
+            if (!array->is_flat()) {
+                if (!AddImplicitDynamicInitializer(decl))
+                    return false;
+                auto na = decl->init_rhs()->to<NewArrayExpr>();
+                std::vector<ir::Value*> dim_nodes;
+                for (auto dim : na->exprs()) {
+                    ir::Value* dim_node = CheckExpr(dim, EXPR_ALLOW_TYPE_SYMS);
+                    if (!dim_node)
+                        return false;
+                    dim_nodes.emplace_back(dim_node);
+                }
+                decl->set_sema_init_rhs(new ir::NewArray(na, dim_nodes, array));
+            }
         }
-        return AddImplicitDynamicInitializer(decl);
-    }
-
-    if (!CheckExprForArrayInitializer(init))
-        return false;
-
-    if (type.is_new && type.isCharArray()) {
-        if (init->as<StringExpr>())
-            return true;
-    }
-
-    if (decl->vclass() == sARGUMENT) {
-        error(init->pos(), 185);
-        return false;
-    }
-
-    NewArrayExpr* ctor = init->as<NewArrayExpr>();
-    if (!ctor) {
-        error(init->pos(), 160);
-        return false;
-    }
-
-    if (ctor->tag() != type.semantic_tag()) {
-        error(ctor->pos(), 164, type_to_name(ctor->tag()), type_to_name(type.semantic_tag()));
-        return false;
-    }
-
-    size_t expected_dims = type.numdim();
-    if (gTypes.find(type.semantic_tag())->isEnumStruct())
-        expected_dims--;
-    if (expected_dims != ctor->exprs().size()) {
-        error(19, (int)expected_dims, (int)ctor->exprs().size());
-        return false;
     }
 
     return true;
 }
 
-class ArrayEmitter final
-{
-  public:
-    ArrayEmitter(const typeinfo_t& type, Expr* init)
-      : type_(type),
-        es_(nullptr),
-        init_(init),
-        pending_zeroes_(0)
-    {
-        Type* t = gTypes.find(type.semantic_tag());
-        if (t->asEnumStruct())
-            es_ = t;
-    }
-
-    void Emit();
-
-    tr::vector<cell>& iv() {
-        return iv_;
-    }
-    tr::vector<cell>& data() {
-        return data_;
-    }
-    size_t pending_zeroes() const {
-        return pending_zeroes_;
-    }
-    size_t data_size() const {
-        return data_.size() + pending_zeroes_;
-    }
-    void add_data(cell value);
-
-  private:
-    static const int kDataFlag = 0x80000000;
-
-    cell Emit(int rank, Expr* expr);
-
-    size_t AddString(StringExpr* expr);
-    void AddInlineArray(symbol* field, ArrayExpr* expr);
-    void EmitPadding(size_t rank_size, int tag, size_t emitted, bool ellipses,
-                     const ke::Maybe<cell> prev1, const ke::Maybe<cell> prev2);
-
-  private:
-    const typeinfo_t& type_;
-    Type* es_;
-    Expr* init_;
-    tr::vector<cell> iv_;
-    tr::vector<cell> data_;
-    size_t pending_zeroes_;
-};
-
-void
-ArrayEmitter::Emit()
-{
-    Emit(0, init_);
-
-    // Leaf addresses (those pointing into data) need to be adjusted, since
-    // the data block will be appended directly after the iv.
-    for (size_t i = 0; i < iv_.size(); i++) {
-        if (!(iv_[i] & kDataFlag))
-            continue;
-        iv_[i] &= ~kDataFlag;
-        iv_[i] += ((cell)iv_.size() * sizeof(cell));
-        assert(iv_[i] >= 0 && iv_[i] < INT_MAX);
-    }
-}
-
-cell
-ArrayEmitter::Emit(int rank, Expr* init)
-{
-    if (rank != type_.numdim() - 1) {
-        assert(type_.dim[rank]);
-
-        size_t start = iv_.size();
-        assert(!(start & kDataFlag));
-
-        iv_.resize(start + type_.dim[rank]);
-
-        ArrayExpr* array = init ? init->as<ArrayExpr>() : nullptr;
-        assert(!array || (array->exprs().size() == size_t(type_.dim[rank])));
-
-        for (int i = 0; i < type_.dim[rank]; i++) {
-            Expr* child = array ? array->exprs().at(i) : nullptr;
-
-            // Note: use a temporary to store the result of Emit(), since
-            // the address of iv_[start+i] could be evaluated and cached,
-            // then invalidated by a resize.
-            cell addr = Emit(rank + 1, child);
-            iv_[start + i] = addr;
-        }
-        return start * sizeof(cell);
-    }
-
-    size_t start = data_size();
-    assert(!(start & kDataFlag));
-
-    bool ellipses = false;
-    ke::Maybe<cell> prev1, prev2;
-    if (!init) {
-        assert(type_.dim[rank]);
-    } else if (ArrayExpr* array = init->as<ArrayExpr>()) {
-        PoolArray<symbol*>* field_list = nullptr;
-        symbol** field_iter = nullptr;
-        if (es_) {
-            symbol* esroot = es_->asEnumStruct();
-            field_list = &esroot->data()->asEnumStruct()->fields;
-            field_iter = field_list->begin();
-        }
-
-        for (const auto& item : array->exprs()) {
-            if (StringExpr* expr = item->as<StringExpr>()) {
-                // Substrings can only appear in an enum struct. Normal 2D
-                // cases would flow through the outer string check.
-                assert(es_);
-
-                size_t emitted = AddString(expr);
-
-                symbol* field = *field_iter;
-                assert(field);
-
-                EmitPadding(field->dim.array.length, field->x.tags.index, emitted, false, {}, {});
-            } else if (ArrayExpr* expr = item->as<ArrayExpr>()) {
-                // Subarrays can only appear in an enum struct. Normal 2D cases
-                // would flow through the check at the start of this function.
-                assert(es_);
-                symbol* field = *field_iter;
-                AddInlineArray(field, expr);
-            } else {
-                assert(item->val().ident == iCONSTEXPR);
-                add_data(item->val().constval);
-                prev2 = prev1;
-                prev1 = ke::Some(item->val().constval);
-            }
-
-            if (field_list) {
-                assert(field_iter != field_list->end() && (*field_iter)->ident == iCONSTEXPR);
-                field_iter++;
-            }
-        }
-        ellipses = array->ellipses();
-    } else if (StringExpr* expr = init->as<StringExpr>()) {
-        AddString(expr);
-    } else {
-        assert(false);
-    }
-
-    size_t emitted = data_size() - start;
-
-    EmitPadding(type_.dim[rank], type_.tag(), emitted, ellipses, prev1, prev2);
-
-    return (start * sizeof(cell)) | kDataFlag;
-}
-
-void
-ArrayEmitter::AddInlineArray(symbol* field, ArrayExpr* array)
-{
-    ke::Maybe<cell> prev1, prev2;
-
-    for (const auto& item : array->exprs()) {
-        assert(item->val().ident == iCONSTEXPR);
-        add_data(item->val().constval);
-        prev2 = prev1;
-        prev1 = ke::Some(item->val().constval);
-    }
-
-    EmitPadding(field->dim.array.length, field->x.tags.index, array->exprs().size(),
-                array->ellipses(), prev1, prev2);
-}
-
-void
-ArrayEmitter::EmitPadding(size_t rank_size, int tag, size_t emitted, bool ellipses,
-                          const ke::Maybe<cell> prev1, const ke::Maybe<cell> prev2)
-{
-    // Pad remainder to zeroes if the array was explicitly sized.
-    if (tag == pc_tag_string)
-        rank_size = char_array_cells(rank_size);
-
-    if (rank_size > emitted) {
-        if (ellipses) {
-            cell step = 0;
-            if (prev2.isValid())
-                step = prev1.get() - prev2.get();
-
-            cell next_value = prev1.get() + step;
-            while (emitted < rank_size) {
-                add_data(next_value);
-                next_value += step;
-                emitted++;
-            }
-        } else {
-            pending_zeroes_ += rank_size - emitted;
-        }
-    }
-}
-
-size_t
-ArrayEmitter::AddString(StringExpr* expr)
-{
-    std::vector<cell> out;
-    litadd_str(expr->text()->chars(), expr->text()->length(), &out);
-
-    for (const auto& val : out)
-        add_data(val);
-
-    return out.size();
-}
-
-void
-ArrayEmitter::add_data(cell value)
-{
-    if (!value) {
-        pending_zeroes_++;
-        return;
-    }
-
-    if (pending_zeroes_) {
-        data_.resize(data_.size() + pending_zeroes_);
-        pending_zeroes_ = 0;
-    }
-    data_.emplace_back(value);
-}
-
-void
-BuildArrayInitializer(const typeinfo_t& type, Expr* init, ArrayData* array)
-{
-    ArrayEmitter emitter(type, init);
-    emitter.Emit();
-
-    array->iv = std::move(emitter.iv());
-    array->data = std::move(emitter.data());
-    array->zeroes = emitter.pending_zeroes();
-}
-
-void
-BuildArrayInitializer(VarDecl* decl, ArrayData* array, cell base_address)
-{
-    BuildArrayInitializer(decl->type(), decl->init_rhs(), array);
-
-    for (auto& v : array->iv)
-        v += base_address;
-}
+} // namespace cc
+} // namespace sp

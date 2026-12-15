@@ -31,6 +31,7 @@ namespace smxdasm
         public const byte kBool = 0x01;
         public const byte kInt32 = 0x06;
         public const byte kFloat32 = 0x0c;
+        public const byte kInt8 = 0x09;
         public const byte kChar8 = 0x0e;
         public const byte kAny = 0x10;
         public const byte kTopFunction = 0x11;
@@ -44,6 +45,8 @@ namespace smxdasm
         public const byte kTypeset = 0x44;
         public const byte kStruct = 0x45;
         public const byte kEnumStruct = 0x46;
+
+        public const byte kLocalSlots = 0x60;
 
         public const byte kVoid = 0x70;
         public const byte kVariadic = 0x71;
@@ -104,7 +107,26 @@ namespace smxdasm
         public string FunctionTypeFromOffset(int offset)
         {
             TypeBuilder b = new TypeBuilder(smx_file_, bytes_, offset);
+            b.match(cb.kFunction);
             return b.DecodeFunction();
+        }
+
+        public string[] LocalTypesFromOffset(int offset)
+        {
+            if (offset == 0)
+                return new string[]{};
+
+            if (bytes_[offset] != cb.kLocalSlots)
+                return new string[]{"invalid local signature"};
+            offset++;
+
+            int count = (short)(bytes_[offset]) | ((short)(bytes_[offset + 1]) << 8);
+            offset += 2;
+
+            string[] locals = new string[count];
+            for (int i = 0; i < count; i++)
+                locals[i] = BuildTypename(ref offset);
+            return locals;
         }
 
         public string[] TypesetTypesFromOffset(int offset)
@@ -164,6 +186,7 @@ namespace smxdasm
                     case cb.kBool: return "bool";
                     case cb.kInt32: return "int";
                     case cb.kFloat32: return "float";
+                    case cb.kInt8: return "int8";
                     case cb.kChar8: return "char";
                     case cb.kAny: return "any";
                     case cb.kTopFunction: return "Function";
@@ -247,7 +270,7 @@ namespace smxdasm
                 return signature;
             }
 
-            private bool match(byte b)
+            public bool match(byte b)
             {
                 if (bytes_[offset_] != b)
                     return false;
@@ -287,6 +310,7 @@ namespace smxdasm
         public int pcode_start;
         public int pcode_end;
         public int signature;
+        public int locals;
     }
 
     public class SmxRttiMethodTable : SmxRttiListTable
@@ -304,6 +328,8 @@ namespace smxdasm
                 Methods[i].pcode_start = reader.ReadInt32();
                 Methods[i].pcode_end = reader.ReadInt32();
                 Methods[i].signature = reader.ReadInt32();
+                if (row_size_ >= 20)
+                    Methods[i].locals = reader.ReadInt32();
             }
         }
 

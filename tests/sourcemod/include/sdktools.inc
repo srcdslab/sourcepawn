@@ -60,9 +60,9 @@ enum SDKCallType
 	SDKCall_Player,         /**< CBasePlayer call */
 	SDKCall_GameRules,      /**< CGameRules call */
 	SDKCall_EntityList,     /**< CGlobalEntityList call */
-	SDKCall_Raw,            /**< |this| pointer with an arbitrary address */
+	SDKCall_Raw,            /**< |this| pointer with an arbitrary address. You should pass a SourceMod's Address */
 	SDKCall_Server,         /**< CBaseServer call */
-	SDKCall_Engine          /**< CVEngineServer call */
+	SDKCall_Engine,         /**< CVEngineServer call */
 };
 
 enum SDKLibrary
@@ -88,7 +88,8 @@ enum SDKType
 	SDKType_Float,          /**< Float (any) */
 	SDKType_Edict,          /**< edict_t (always as pointer) */
 	SDKType_String,         /**< NULL-terminated string (always as pointer) */
-	SDKType_Bool            /**< Boolean (any) */
+	SDKType_Bool,           /**< Boolean (any) */
+	SDKType_Address,        /**< SourceMod's Address */
 };
 
 enum SDKPassMethod
@@ -190,10 +191,12 @@ native Handle EndPrepSDKCall();
  * If the return value is a Vector or QAngles, the SECOND parameter must be a Float[3].
  * If the return value is a string, the THIRD parameter must be a String buffer, and the
  *  FOURTH parameter must be the maximum length.
+ * If the return value is a SourceMod's Address, the SECOND parameter must be an Address variable.
  * All parameters must be passed after the above is followed.  Failure to follow these
  *  rules will result in crashes or wildly unexpected behavior!
  *
  * If the return value is a float or integer, the return value will be this value.
+ * If the return value is a string, the value returned by the function will be the number of bytes written, or -1 for NULL.
  * If the return value is a CBaseEntity, CBasePlayer, or edict, the return value will
  *  always be the entity index, or -1 for NULL.
  *

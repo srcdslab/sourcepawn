@@ -1,0 +1,3 @@
+(10) : error 456: expected scalar type, got "char[256]"
+(26) : error 456: expected scalar type, got "char[16]"
+(28) : error 456: expected scalar type, got "char[]"

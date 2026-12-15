@@ -1,52 +1,51 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
-//  Pawn compiler - Recursive descend expresion parser
 //
-//  Copyright (c) ITB CompuPhase, 1997-2005
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
-//
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
+// Copyright (c) 2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2005
 
 #include <assert.h>
 #include <string.h>
 
 #include <deque>
 
+#include <amtl/am-bits.h>
 #include <amtl/am-raii.h>
+#include "builtin-generator.h"
 #include "compile-options.h"
+#include "constant-fold.h"
 #include "errors.h"
+#include "ir-node.h"
 #include "lexer.h"
 #include "lexer-inl.h"
 #include "parser.h"
 #include "parse-node.h"
 #include "sc.h"
-#include "sctracker.h"
-#include "scvars.h"
 #include "semantics.h"
 #include "types.h"
 
-using namespace sp;
+namespace sp {
+namespace cc {
 
-bool Parser::sInPreprocessor = false;
-bool Parser::sDetectedIllegalPreprocessorSymbols = false;
-
-Parser::Parser(CompileContext& cc)
+Parser::Parser(CompileContext& cc, Semantics* sema)
   : cc_(cc),
+    sema_(sema),
     lexer_(cc.lexer())
 {
-    types_ = &gTypes;
+    types_ = cc_.types();
+    class_atom_ = cc_.atom("class");
+    property_atom_ = cc_.atom("property");
+    float_atom_ = cc_.atom("float");
+    bool_atom_ = cc_.atom("bool");
+    float_tag_atom_ = cc_.atom("Float");
+    string_tag_atom_ = cc_.atom("String");
+    underscore_atom_ = cc_.atom("_");
+    any_atom_ = cc_.atom("any");
+    intptr_atom_ = cc_.atom("intptr");
+    int8_atom_ = cc_.atom("int8");
+    int16_atom_ = cc_.atom("int16");
+    int64_atom_ = cc_.atom("int64");
 }
 
 Parser::~Parser()
@@ -62,7 +61,6 @@ Parser::Parse()
     });
 
     std::vector<Stmt*> stmts;
-    CreateInitialScopes(&stmts);
 
     // Prime the lexer.
     lexer_->Start();
@@ -73,20 +71,9 @@ Parser::Parse()
 
         int tok = lexer_->lex();
 
-        // We don't have end-of-file tokens (yet), so we pop static scopes
-        // before every declaration. This should be after lexer_->lex() so we've
-        // processed any end-of-file events. 
-        bool changed = false;
-        int fcurrent = lexer_->fcurrent();
-        while (!static_scopes_.empty() && static_scopes_.back()->fnumber() != fcurrent) {
-            changed = true;
-            static_scopes_.pop_back();
-        }
-        assert(!static_scopes_.empty());
-
-        if (changed) {
-            stmts.emplace_back(new ChangeScopeNode(lexer_->pos(), static_scopes_.back(),
-                                                   lexer_->inpf()->name()));
+        if (sources_index_ != lexer_->fcurrent()) {
+            ChangeStaticScope(&stmts);
+            sources_index_ = lexer_->fcurrent();
         }
 
         switch (tok) {
@@ -94,9 +81,14 @@ Parser::Parse()
                 /* ignore zero's */
                 break;
             case tSYMBOL:
+                if (lexer_->current_token()->atom == class_atom_) {
+                    decl = parse_class();
+                    break;
+                }
                 // Fallthrough.
             case tINT:
             case tOBJECT:
+            case tDOUBLE:
             case tCHAR:
             case tVOID:
             case tLABEL:
@@ -106,8 +98,8 @@ Parser::Parse()
             case tSTATIC:
             case tPUBLIC:
             case tSTOCK:
-            case tOPERATOR:
             case tNATIVE:
+            case tBUILTIN:
             case tFORWARD: {
                 auto tok = *lexer_->current_token();
                 decl = parse_unknown_decl(&tok);
@@ -129,6 +121,10 @@ Parser::Parse()
             case tSTRUCT:
                 decl = parse_pstruct();
                 break;
+            case tLET:
+                decl = parse_let_decl(sGLOBAL);
+                lexer_->need(tTERM);
+                break;
             case tCONST:
                 decl = parse_const(sGLOBAL);
                 break;
@@ -141,9 +137,6 @@ Parser::Parse()
             case tMETHODMAP:
                 decl = parse_methodmap();
                 break;
-            case tUSING:
-                decl = parse_using();
-                break;
             case tSYN_PRAGMA_UNUSED:
                 // These get added to the end so they can bind before use.
                 if (auto decl = parse_pragma_unused())
@@ -153,27 +146,24 @@ Parser::Parse()
             case tpTRYINCLUDE: {
                 if (!lexer_->need(tSYN_INCLUDE_PATH))
                     break;
-                auto name = lexer_->current_token()->data;
-                auto result = lexer_->PlungeFile(name.c_str() + 1, (name[0] != '<'), TRUE);
+                auto name = lexer_->current_token()->data();
+                auto pos = lexer_->current_token()->start;
+                auto result = lexer_->PlungeFile(pos, name.substr(1), (name[0] != '<'), TRUE);
                 if (!result && tok != tpTRYINCLUDE) {
                     report(417) << name.substr(1);
                     cc_.set_must_abort();
                 }
-
-                int fcurrent = lexer_->fcurrent();
-                static_scopes_.emplace_back(new SymbolScope(cc_.globals(), sFILE_STATIC, fcurrent));
-                decl = new ChangeScopeNode(lexer_->pos(), static_scopes_.back(), name.substr(1));
                 break;
             }
             case '}':
-                error(54); /* unmatched closing brace */
+                report(54); /* unmatched closing brace */
                 break;
             case '{':
-                error(55); /* start of function body without function header */
+                report(55); /* start of function body without function header */
                 break;
             default:
                 if (lexer_->freading()) {
-                    error(10);    /* illegal function or declaration */
+                    report(10);    /* illegal function or declaration */
                     lexer_->lexclr(TRUE); /* drop the rest of the line */
                 }
         }
@@ -196,25 +186,15 @@ Parser::Parse()
     return new ParseTree(list);
 }
 
-void Parser::CreateInitialScopes(std::vector<Stmt*>* stmts) {
-    // Create a static scope for the main file.
-    {
-        int fcurrent = lexer_->fcurrent();
-        assert(fcurrent == 0);
-        static_scopes_.emplace_back(new SymbolScope(cc_.globals(), sFILE_STATIC, fcurrent));
-        stmts->emplace_back(new ChangeScopeNode({}, static_scopes_.back(),
-                                                lexer_->inpf()->name()));
+void Parser::ChangeStaticScope(std::vector<Stmt*>* stmts) {
+    auto sources_index = lexer_->fcurrent();
+    auto iter = static_scopes_.find(sources_index);
+    if (iter == static_scopes_.end()) {
+        auto scope = new SymbolScope(cc_.globals(), sFILE_STATIC, sources_index);
+        iter = static_scopes_.emplace(sources_index, scope).first;
     }
 
-    if (!cc_.default_include().empty()) {
-        const char* incfname = cc_.default_include().c_str();
-        if (lexer_->PlungeFile(incfname, FALSE, TRUE)) {
-            int fcurrent = lexer_->fcurrent();
-            static_scopes_.emplace_back(new SymbolScope(cc_.globals(), sFILE_STATIC, fcurrent));
-            stmts->emplace_back(new ChangeScopeNode({}, static_scopes_.back(),
-                                lexer_->inpf()->name()));
-        }
-    }
+    stmts->emplace_back(new ChangeScopeNode(lexer_->pos(), iter->second,                        lexer_->inpf()->name()));
 }
 
 Stmt*
@@ -222,7 +202,10 @@ Parser::parse_unknown_decl(const full_token_t* tok)
 {
     declinfo_t decl = {};
 
-    if (tok->id == tNATIVE || tok->id == tFORWARD) {
+    if (tok->id == tBUILTIN && !lexer_->inpf()->is_builtin())
+        report(lexer_->pos(), 463);
+
+    if (tok->id == tNATIVE || tok->id == tFORWARD || tok->id == tBUILTIN) {
         parse_decl(&decl, DECLFLAG_MAYBE_FUNCTION);
         return parse_inline_function(tok->id, decl);
     }
@@ -247,29 +230,31 @@ Parser::parse_unknown_decl(const full_token_t* tok)
             break;
     }
 
-    int flags = DECLFLAG_MAYBE_FUNCTION | DECLFLAG_VARIABLE | DECLFLAG_ENUMROOT;
+    int flags = DECLFLAG_MAYBE_FUNCTION | DECLFLAG_VARIABLE;
     if (tok->id == tNEW)
         flags |= DECLFLAG_OLD;
 
     if (!parse_decl(&decl, flags)) {
         // Error will have been reported earlier. Reset |decl| so we don't crash
         // thinking tag -1 has every flag.
-        decl.type.set_tag(0);
+        decl.type.set_type(types_->type_int());
     }
 
     // Hacky bag o' hints as to whether this is a variable decl.
     bool probablyVariable = tok->id == tNEW || decl.type.has_postdims || !lexer_->peek('(') ||
                             decl.type.is_const;
-
-    if (!decl.opertok && probablyVariable) {
+    if (probablyVariable) {
         if (tok->id == tNEW && decl.type.is_new)
-            error(143);
+            report(143);
 
         VarParams params;
         params.vclass = fstatic ? sSTATIC : sGLOBAL;
-        params.is_public = !!fpublic;
-        params.is_static = !!fstatic;
-        params.is_stock = !!fstock;
+        if (fpublic)
+            params.flags |= VARDECL_PUBLIC;
+        if (fstatic)
+            params.flags |= VARDECL_STATIC;
+        if (fstock)
+            params.flags |= VARDECL_STOCK;
 
         auto stmt = parse_var(&decl, params);
 
@@ -300,23 +285,42 @@ Parser::parse_unknown_decl(const full_token_t* tok)
     return nullptr;
 }
 
-bool
-Parser::PreprocExpr(cell* val, int* tag)
-{
+bool Parser::PreprocExpr(cell* val, Type** type) {
     auto& cc = CompileContext::get();
-    Parser parser(cc);
-    auto expr = parser.hier14();
-    if (!expr)
-        return false;
 
-    Semantics sema(cc, nullptr);
+    Semantics sema(cc);
+    Parser parser(cc, &sema);
+
+    AutoCountErrors errors;
+
+    auto expr = parser.hier14();
+    if (!expr || !errors.ok())
+        return false;
 
     SemaContext sc(&sema);
+    sc.set_preprocessing();
+
     sema.set_context(&sc);
 
-    if (!expr->Bind(sc) || !sema.CheckExpr(expr))
+    if (!expr->Bind(sc))
         return false;
-    return expr->EvalConst(val, tag);
+    ir::Value* checked = sema.CheckExpr(expr);
+    if (!checked)
+        return false;
+
+    auto val_type = checked->type();
+    if (val_type->isFloat() || val_type->isDouble()) {
+        report(488);
+        return false;
+    }
+    if (!val_type->isInt() && !val_type->isBool()) {
+        report(135);
+        return false;
+    }
+
+    // The preprocessor uses a bespoke constant evaluator, and I don't want to
+    // touch the preprocessor, so it gets to keep this.
+    return EvalConst(checked, val, type);
 }
 
 Stmt*
@@ -334,8 +338,7 @@ Parser::parse_var(declinfo_t* decl, VarParams& params)
         // Keep updating this field, as we only care about the last initializer.
         params.struct_init = init && init->as<StructExpr>();
 
-        VarDecl* var = new VarDecl(pos, decl->name, decl->type, params.vclass, params.is_public,
-                                   params.is_static, params.is_stock, init);
+        VarDecl* var = new VarDecl(pos, decl->name, decl->type, params.vclass, params.flags, init);
         stmts.emplace_back(var);
 
         if (!params.autozero)
@@ -345,9 +348,9 @@ Parser::parse_var(declinfo_t* decl, VarParams& params)
             break;
 
         if (decl->type.is_new)
-            reparse_new_decl(decl, DECLFLAG_VARIABLE | DECLFLAG_ENUMROOT);
+            reparse_new_decl(decl, DECLFLAG_VARIABLE);
         else
-            reparse_old_decl(decl, DECLFLAG_VARIABLE | DECLFLAG_ENUMROOT);
+            reparse_old_decl(decl, DECLFLAG_VARIABLE);
     }
 
     if (stmts.size() > 1)
@@ -375,10 +378,10 @@ Parser::parse_enum(int vclass)
     cell increment = 1;
     cell multiplier = 1;
     if (lexer_->match('(')) {
-        error(228);
+        report(228);
         if (lexer_->match(taADD)) {
             if (lexer_->need(tNUMBER)) {
-                if (lexer_->current_token()->value != 1)
+                if (lexer_->current_token()->value() != 1)
                     report(404);
             }
         } else if (lexer_->match(taMULT)) {
@@ -386,7 +389,7 @@ Parser::parse_enum(int vclass)
                 report(404);
         } else if (lexer_->match(taSHL)) {
             if (lexer_->need(tNUMBER)) {
-                if (lexer_->current_token()->value != 1)
+                if (lexer_->current_token()->value() != 1)
                     report(404);
                 multiplier = 2;
             }
@@ -394,7 +397,7 @@ Parser::parse_enum(int vclass)
         lexer_->need(')');
     }
 
-    std::vector<EnumField> fields;
+    std::vector<EnumFieldDecl*> fields;
 
     lexer_->need('{');
 
@@ -404,16 +407,16 @@ Parser::parse_enum(int vclass)
             break;
         }
         if (lexer_->match(tLABEL))
-            error(153);
+            report(153);
 
-        sp::Atom* field_name = nullptr;
+        Atom* field_name = nullptr;
         if (lexer_->need(tSYMBOL))
             field_name = lexer_->current_token()->atom;
 
         auto pos = lexer_->pos();
 
         if (lexer_->match('[')) {
-            error(153);
+            report(153);
             if (!lexer_->match(']')) {
                 hier14();
                 lexer_->need(']');
@@ -425,7 +428,7 @@ Parser::parse_enum(int vclass)
             value = hier14();
 
         if (field_name)
-            fields.push_back(EnumField(pos, field_name, value));
+            fields.push_back(new EnumFieldDecl(pos, field_name, value));
     } while (lexer_->match(','));
 
     lexer_->need('}');
@@ -438,7 +441,7 @@ Parser::parse_enumstruct()
 {
     auto pos = lexer_->pos();
 
-    sp::Atom* struct_name;
+    Atom* struct_name;
     if (!lexer_->needsymbol(&struct_name))
         return nullptr;
 
@@ -449,13 +452,13 @@ Parser::parse_enumstruct()
 
     auto stmt = new EnumStructDecl(pos, struct_name);
 
-    std::vector<EnumStructField> fields;
+    std::vector<LayoutFieldDecl*> fields;
     std::vector<FunctionDecl*> methods;
 
     int opening_line = lexer_->fline();
     while (!lexer_->match('}')) {
         if (!lexer_->freading()) {
-            error(151, opening_line);
+            report(151) << opening_line;
             break;
         }
 
@@ -465,7 +468,7 @@ Parser::parse_enumstruct()
 
         auto decl_pos = lexer_->pos();
         if (!decl.type.has_postdims && lexer_->peek('(')) {
-            auto fun = new FunctionDecl(decl_pos, decl);
+            auto fun = new MemberFunctionDecl(decl_pos, stmt, decl);
             fun->set_is_stock();
             if (!parse_function(fun, 0, true))
                 continue;
@@ -474,13 +477,118 @@ Parser::parse_enumstruct()
             continue;
         }
 
-        fields.emplace_back(EnumStructField{decl_pos, decl});
+        fields.emplace_back(new LayoutFieldDecl(decl_pos, decl, stmt));
 
         lexer_->require_newline(TerminatorPolicy::Semicolon);
     }
 
-    new (&stmt->fields()) PoolArray<EnumStructField>(fields);
+    new (&stmt->fields()) PoolArray<LayoutFieldDecl*>(fields);
     new (&stmt->methods()) PoolArray<FunctionDecl*>(methods);
+
+    lexer_->require_newline(TerminatorPolicy::Newline);
+    return stmt;
+}
+
+Decl* Parser::parse_class() {
+    auto pos = lexer_->pos();
+
+    Atom* class_name;
+    if (!lexer_->needsymbol(&class_name))
+        return nullptr;
+    if (!lexer_->need('{'))
+        return nullptr;
+
+    auto stmt = new ClassDecl(pos, class_name);
+
+    std::vector<LayoutFieldDecl*> fields;
+    std::vector<MemberFunctionDecl*> methods;
+    std::vector<PropertyDecl*> props;
+
+    int opening_line = lexer_->fline();
+    while (!lexer_->match('}')) {
+        if (!lexer_->freading()) {
+            report(151) << opening_line;
+            break;
+        }
+
+        bool is_static = lexer_->match(tSTATIC);
+        if (match_property_keyword()) {
+            auto prop = parse_layout_property(stmt, is_static);
+            if (prop) {
+                props.emplace_back(prop);
+            } else {
+                if (!consume_line())
+                    return stmt;
+            }
+            continue;
+        }
+
+        if (lexer_->match(tNATIVE)) {
+            // "native" is not allowed in class declarations, but we still
+            // parse the line to stay in sync. parse_layout_method emits
+            // error 479 when native is seen on a non-methodmap.
+            lexer_->lexpush();
+            parse_layout_method(stmt);
+            continue;
+        }
+
+        // Consume optional access modifier and static for class members.
+        auto pos = lexer_->pos();
+        bool is_private = lexer_->match(tPRIVATE);
+        if (!is_private)
+            lexer_->match(tPUBLIC);
+
+        // Predictively read the first symbol to detect constructor syntax.
+        Atom* symbol = nullptr;
+        full_token_t symbol_tok;
+        if (lexer_->matchsymbol(&symbol))
+            symbol_tok = *lexer_->current_token();
+
+        declinfo_t decl = {};
+        if (symbol && lexer_->match('(')) {
+            // Constructor: no return type, symbol is the method name.
+            lexer_->lexpush();
+            decl.name = symbol;
+            decl.type.is_new = true;
+        } else if (symbol) {
+            if (!parse_new_decl(&decl, &symbol_tok, DECLFLAG_FIELD))
+                continue;
+        } else if (!parse_new_decl(&decl, nullptr, DECLFLAG_FIELD)) {
+            continue;
+        }
+
+        if (!decl.type.has_postdims && lexer_->peek('(')) {
+            // It's a method.
+            bool is_ctor = !decl.type.bindable() && decl.name == stmt->name();
+
+            if (!decl.type.bindable() && !is_ctor) {
+                report(pos, 110);
+                continue;
+            }
+
+            auto fun = new MemberFunctionDecl(pos, stmt, decl, is_ctor, false);
+            fun->set_is_stock();
+            if (is_static)
+                fun->set_is_static();
+            if (is_private)
+                fun->set_is_private();
+            if (!parse_function(fun, 0, !is_static))
+                continue;
+            methods.emplace_back(fun);
+            continue;
+        }
+
+        // It's a field.
+        auto field = new LayoutFieldDecl(pos, decl, stmt);
+        if (is_private)
+            field->set_is_private();
+        fields.emplace_back(field);
+        lexer_->require_newline(TerminatorPolicy::Semicolon);
+    }
+
+    new (&stmt->fields()) PoolArray<LayoutFieldDecl*>(fields);
+    new (&stmt->methods()) PoolArray<MemberFunctionDecl*>(methods);
+    new (&stmt->properties()) PoolArray<PropertyDecl*>(props);
 
     lexer_->require_newline(TerminatorPolicy::Newline);
     return stmt;
@@ -491,10 +599,10 @@ Parser::parse_pstruct()
 {
     auto pos = lexer_->pos();
 
-    sp::Atom* ident = nullptr;
+    Atom* ident = nullptr;
     lexer_->needsymbol(&ident);
 
-    std::vector<StructField> fields;
+    std::vector<LayoutFieldDecl*> fields;
 
     lexer_->need('{');
     do {
@@ -505,7 +613,6 @@ Parser::parse_pstruct()
         }
 
         declinfo_t decl = {};
-        decl.type.ident = iVARIABLE;
 
         lexer_->need(tPUBLIC);
         auto pos = lexer_->pos();
@@ -515,10 +622,10 @@ Parser::parse_pstruct()
         }
 
         if (ident)
-            fields.push_back(StructField(pos, decl.name, decl.type));
+            fields.push_back(new LayoutFieldDecl(pos, decl));
 
         lexer_->require_newline(TerminatorPolicy::NewlineOrSemicolon);
-    } while (!lexer_->peek('}'));
+    } while (lexer_->freading() && !lexer_->peek('}'));
 
     lexer_->need('}');
     lexer_->match(';'); // eat up optional semicolon
@@ -526,19 +633,27 @@ Parser::parse_pstruct()
     return new PstructDecl(pos, ident, fields);
 }
 
-Decl*
-Parser::parse_typedef()
-{
+Decl* Parser::parse_typedef() {
     auto pos = lexer_->pos();
 
-    sp::Atom* ident;
+    Atom* ident;
     if (!lexer_->needsymbol(&ident))
         return nullptr;
 
     lexer_->need('=');
 
-    auto type = parse_function_type();
-    return new TypedefDecl(pos, ident, type);
+    if (lexer_->peek('(') || lexer_->peek(tFUNCTION)) {
+        auto type = parse_function_type();
+        return new TypedefDecl(pos, ident, type);
+    } else {
+        typeinfo_t* ti = cc_.allocator().alloc<typeinfo_t>();
+        if (!parse_new_typeexpr(ti, nullptr, 0))
+            return nullptr;
+
+        lexer_->require_newline(TerminatorPolicy::Semicolon);
+        cc_.reports()->ResetErrorFlag();
+        return new TypedefDecl(pos, ident, ti);
+    }
 }
 
 Decl*
@@ -546,7 +661,7 @@ Parser::parse_typeset()
 {
     auto pos = lexer_->pos();
 
-    sp::Atom* ident = nullptr;
+    Atom* ident = nullptr;
     lexer_->needsymbol(&ident);
 
     std::vector<TypedefInfo*> types;
@@ -565,54 +680,20 @@ Parser::parse_typeset()
     return new TypesetDecl(pos, ident, types);
 }
 
-Decl*
-Parser::parse_using()
-{
-    auto pos = lexer_->pos();
-
-    auto validate = [this]() -> bool {
-        sp::Atom* ident;
-        if (!lexer_->needsymbol(&ident))
-            return false;
-        if (strcmp(ident->chars(), "__intrinsics__") != 0) {
-            error(156);
-            return false;
-        }
-        if (!lexer_->need('.'))
-            return false;
-        if (!lexer_->needsymbol(&ident))
-            return false;
-        if (strcmp(ident->chars(), "Handle") != 0) {
-            error(156);
-            return false;
-        }
-        return true;
-    };
-    if (!validate()) {
-        lexer_->lexclr(TRUE);
-        return nullptr;
-    }
-
-    lexer_->require_newline(TerminatorPolicy::Semicolon);
-    return new UsingDecl(pos);
-}
-
 Stmt*
 Parser::parse_pragma_unused()
 {
     auto pos = lexer_->pos();
 
-    auto data = std::move(lexer_->current_token()->data);
+    const auto& data = lexer_->current_token()->data();
     std::vector<std::string> raw_names = ke::Split(data, ",");
-    std::vector<sp::Atom*> names;
+    std::vector<Atom*> names;
     for (const auto& raw_name : raw_names)
-        names.emplace_back(gAtoms.add(raw_name));
+        names.emplace_back(cc_.atom(raw_name));
     return new PragmaUnusedStmt(pos, names);
 }
 
-Stmt*
-Parser::parse_const(int vclass)
-{
+Stmt* Parser::parse_const(int vclass) {
     std::vector<Stmt*> stmts;
     do {
         auto pos = lexer_->pos();
@@ -624,14 +705,14 @@ Parser::parse_const(int vclass)
         switch (lexer_->lex()) {
             case tINT:
             case tOBJECT:
+            case tDOUBLE:
             case tCHAR: {
                 auto tok = *lexer_->current_token();
                 parse_new_typename(&tok, &rt);
                 break;
             }
             case tLABEL:
-                rt = TypenameInfo{lexer_->current_token()->atom};
-                rt.set_is_label();
+                rt = TypenameInfo(lexer_->current_token()->atom, true);
                 break;
             case tSYMBOL: {
                 auto tok = *lexer_->current_token();
@@ -643,16 +724,20 @@ Parser::parse_const(int vclass)
                     // Otherwise, we got "const X ..." so the tag is int. Give the
                     // symbol back to the lexer so we get it as the name.
                     lexer_->lexpush();
-                    rt = TypenameInfo{0};
+                    rt = TypenameInfo{types_->type_int()};
                 }
                 break;
             }
+            case tLET:
+                report(23);
+                rt = TypenameInfo{types_->type_int()};
+                break;
             default:
-                error(122);
+                report(122);
                 break;
         }
 
-        sp::Atom* name = nullptr;
+        Atom* name = nullptr;
         lexer_->needsymbol(&name);
 
         lexer_->need('=');
@@ -684,7 +769,12 @@ Parser::parse_const(int vclass)
 Expr*
 Parser::hier14()
 {
+    ke::SaveAndSet<bool> disallow_empty_array_index(&allow_empty_array_index_, false);
+
     Expr* node = hier13();
+
+    if (!node)
+        return node;
 
     int tok = lexer_->lex();
     auto pos = lexer_->pos();
@@ -703,7 +793,7 @@ Parser::hier14()
             break;
         case '=': /* simple assignment */
             if (in_test_)
-                error(211); /* possibly unintended assignment */
+                report(211); /* possibly unintended assignment */
             break;
         default:
             lexer_->lexpush();
@@ -743,6 +833,11 @@ Parser::plnge(const int* opstr, NewHierFn hier)
         auto pos = lexer_->pos();
         Expr* right = (this->*hier)();
 
+        if (!right) {
+            lexer_->lex();
+            break;
+        }
+
         int token = opstr[opidx];
         switch (token) {
             case tlOR:
@@ -774,8 +869,18 @@ Parser::plnge_rel(const int* opstr, NewHierFn hier)
         auto pos = lexer_->pos();
         Expr* right = (this->*hier)();
 
+        if (!right) {
+            lexer_->lex();
+            break;
+        }
+
         ops.push_back(CompareOp(pos, opstr[opidx], right));
     } while (nextop(&opidx, opstr));
+
+    if (ops.size() == 1) {
+        // Devolve this to BinaryExpr which is much saner.
+        return new BinaryExpr(chain_pos, ops[0].token, first, ops[0].expr);
+    }
 
     return new ChainedCompareExpr(chain_pos, first, ops);
 }
@@ -792,8 +897,11 @@ Parser::hier13()
             ke::SaveAndSet<bool> allowtags(&lexer_->allow_tags(), false);
             left = hier13();
         }
-        lexer_->need(':');
+        if (!left || !lexer_->need(':'))
+            return node;
         Expr* right = hier13();
+        if (!right)
+            return node;
         return new TernaryExpr(pos, node, left, right);
     }
     return node;
@@ -863,12 +971,19 @@ Expr*
 Parser::hier2()
 {
     int tok = lexer_->lex();
+    if (tok == 0) {
+        report(453);
+        return nullptr;
+    }
+
     auto pos = lexer_->pos();
     switch (tok) {
         case tINC: /* ++lval */
         case tDEC: /* --lval */
         {
             Expr* node = hier2();
+            if (!node)
+                return nullptr;
             return new PreIncExpr(pos, tok, node);
         }
         case '~':
@@ -876,13 +991,15 @@ Parser::hier2()
         case '!':
         {
             Expr* node = hier2();
+            if (!node)
+                return nullptr;
             return new UnaryExpr(pos, tok, node);
         }
         case tNEW:
         {
             // :TODO: unify this to only care about types. This will depend on
             // removing immediate name resolution from parse_new_typename.
-            sp::Atom* ident;
+            Atom* ident;
             if (lexer_->matchsymbol(&ident)) {
                 if (lexer_->match('(')) {
                     Expr* target = new SymbolExpr(lexer_->pos(), ident);
@@ -893,7 +1010,7 @@ Parser::hier2()
 
             TypenameInfo rt;
             if (!parse_new_typename(nullptr, &rt))
-                rt = TypenameInfo{0};
+                rt = TypenameInfo{types_->type_int()};
 
             if (!lexer_->need('['))
                 return nullptr;
@@ -908,42 +1025,30 @@ Parser::hier2()
                 report(240) << lexer_->current_token()->atom;
             }
             Expr* expr = hier2();
+            if (!expr)
+                return nullptr;
             return new CastExpr(pos, tok, ti, expr);
         }
         case tSIZEOF:
         {
-            int parens = 0;
+            ke::SaveAndSet<bool> allow_empty_array_index(&allow_empty_array_index_, true);
+
+            // Manually strip '(' tokens to avoid re-entering hier14 and resetting
+            // the IndexExpr parsing flag.
+            unsigned int nparens = 0;
             while (lexer_->match('('))
-                parens++;
+                nparens++;
 
-            sp::Atom* ident;
-            if (lexer_->match(tTHIS)) {
-                ident = gAtoms.add("this");
-            } else {
-                if (!lexer_->needsymbol(&ident))
-                    return nullptr;
+            Expr* inner = hier1();
+            if (!inner)
+                return nullptr;
+
+            while (nparens--) {
+                if (!lexer_->need(')'))
+                    break;
             }
 
-            int array_levels = 0;
-            while (lexer_->match('[')) {
-                array_levels++;
-                lexer_->need(']');
-            }
-
-            Atom* field = nullptr;
-            int token = lexer_->lex();
-            if (token == tDBLCOLON || token == '.') {
-                if (!lexer_->needsymbol(&field))
-                    return nullptr;
-            } else {
-                lexer_->lexpush();
-                token = 0;
-            }
-
-            while (parens--)
-                lexer_->need(')');
-
-            return new SizeofExpr(pos, ident, field, token, array_levels);
+            return new SizeofExpr(pos, inner);
         }
         default:
             lexer_->lexpush();
@@ -993,13 +1098,15 @@ Parser::hier1()
         int tok = lexer_->lex();
         if (tok == '.' || tok == tDBLCOLON) {
             auto pos = lexer_->pos();
-            sp::Atom* ident;
+            Atom* ident;
             if (!lexer_->needsymbol(&ident))
                 break;
             base = new FieldAccessExpr(pos, tok, base, ident);
         } else if (tok == '[') {
             auto pos = lexer_->pos();
-            Expr* inner = hier14();
+            Expr* inner = nullptr;
+            if (!(allow_empty_array_index_ && lexer_->peek(']')))
+                inner = hier14();
             base = new IndexExpr(pos, base, inner);
             lexer_->need(']');
         } else if (tok == '(') {
@@ -1027,21 +1134,29 @@ Parser::primary()
         auto pos = lexer_->pos();
         do {
             Expr* child = hier14();
+            if (!child)
+                break;
             exprs.emplace_back(child);
         } while (lexer_->match(','));
         lexer_->need(')');
         lexer_->lexclr(FALSE); /* clear lexer_->lex() push-back, it should have been
                         * cleared already by lexer_->need() */
+        if (exprs.empty())
+            return nullptr;
         if (exprs.size() > 1)
             return new CommaExpr(pos, exprs);
         return exprs[0];
     }
 
     int tok = lexer_->lex();
+    if (tok == 0)
+        return nullptr;
     if (tok == tTHIS)
         return new ThisExpr(lexer_->pos());
     if (tok == tSYMBOL)
         return new SymbolExpr(lexer_->pos(), lexer_->current_token()->atom);
+    if (tok == tFUNCTION)
+        return parse_function_expr();
 
     lexer_->lexpush();
 
@@ -1058,17 +1173,33 @@ Parser::constant()
             return new NullExpr(pos);
         case tCHAR_LITERAL:
         case tNUMBER:
-            return new NumberExpr(pos, lexer_->current_token()->value);
+            return new NumberExpr(pos, types_->type_int(), lexer_->current_token()->value());
+        case tNUMBER64:
+        {
+            const auto& atom = lexer_->current_token()->atom;
+            auto value = ParseInt64(atom->chars());
+            if (!value)
+                report(135);
+            return new NumberExpr(pos, types_->type_int64(), value.value_or(0));
+        }
         case tRATIONAL:
-            return new FloatExpr(pos, lexer_->current_token()->value);
+            return new NumberExpr(pos, types_->type_float(), lexer_->current_token()->value());
+        case tDOUBLE_LITERAL: {
+            const auto& atom = lexer_->current_token()->atom;
+            char* endptr;
+            uint64_t bits = strtoull(atom->chars(), &endptr, 10);
+            return new NumberExpr(pos, types_->type_double(), ke::BitCast<double>(bits));
+        }
         case tSTRING: {
-            const auto& str = lexer_->current_token()->data;
-            return new StringExpr(pos, str.c_str(), str.size());
+            const auto& atom = lexer_->current_token()->atom;
+            return new StringExpr(pos, atom);
         }
         case tTRUE:
-            return new TaggedValueExpr(lexer_->pos(), pc_tag_bool, 1);
+            return new NumberExpr(lexer_->pos(), types_->type_bool(), 1);
         case tFALSE:
-            return new TaggedValueExpr(lexer_->pos(), pc_tag_bool, 0);
+            return new NumberExpr(lexer_->pos(), types_->type_bool(), 0);
+        case tINVALID_FUNCTION:
+            return new NumberExpr(lexer_->pos(), types_->type_null(), 0);
         case '{':
         {
             std::vector<Expr*> exprs;
@@ -1078,15 +1209,17 @@ Parser::constant()
                     ellipses = true;
                     break;
                 }
-                if (Expr* child = hier14())
-                    exprs.emplace_back(child);
+                Expr* child = hier14();
+                if (!child)
+                    break;
+                exprs.emplace_back(child);
             } while (lexer_->match(','));
             if (!lexer_->need('}'))
                 lexer_->lexclr(FALSE);
             return new ArrayExpr(pos, exprs, ellipses);
         }
         default:
-          error(29);
+          report(29);
           return nullptr;
     }
 }
@@ -1102,7 +1235,7 @@ Parser::parse_call(const token_pos_t& pos, int tok, Expr* target)
     do {
         token_pos_t name_pos;
 
-        sp::Atom* name = nullptr;
+        Atom* name = nullptr;
         if (lexer_->match('.')) {
             named_params = true;
 
@@ -1113,12 +1246,16 @@ Parser::parse_call(const token_pos_t& pos, int tok, Expr* target)
             lexer_->need('=');
         } else {
             if (named_params)
-                error(44);
+                report(44);
         }
 
         Expr* expr = nullptr;
-        if (!lexer_->match('_'))
-            expr = hier14();
+        if (!name && lexer_->match(tELLIPS)) {
+            expr = new SpreadArgsExpr(lexer_->pos());
+        } else {
+            if (!lexer_->match('_'))
+                expr = hier14();
+        }
 
         if (name && expr)
             expr = new NamedArgExpr(name_pos, name, expr);
@@ -1145,7 +1282,7 @@ Parser::parse_view_as()
     TypenameInfo ti;
     {
         if (!parse_new_typename(nullptr, &ti))
-            ti = TypenameInfo{0};
+            ti = TypenameInfo{types_->type_int()};
     }
     lexer_->need('>');
 
@@ -1159,14 +1296,12 @@ Parser::parse_view_as()
     return new CastExpr(pos, tVIEW_AS, ti, expr);
 }
 
-Expr*
-Parser::struct_init()
-{
+Expr* Parser::struct_init() {
     StructExpr* init = new StructExpr(lexer_->pos());
 
     // '}' has already been lexed.
     do {
-        sp::Atom* name = nullptr;
+        Atom* name = nullptr;
         lexer_->needsymbol(&name);
 
         auto start_pos = lexer_->pos();
@@ -1178,16 +1313,16 @@ Parser::struct_init()
         Expr* expr = nullptr;
         switch (lexer_->lex()) {
             case tSTRING: {
-                const auto& str = lexer_->current_token()->data;
-                expr = new StringExpr(pos, str.c_str(), str.size());
+                const auto& atom = lexer_->current_token()->atom;
+                expr = new StringExpr(pos, atom);
                 break;
             }
             case tCHAR_LITERAL:
             case tNUMBER:
-                expr = new NumberExpr(pos, lexer_->current_token()->value);
+                expr = new NumberExpr(pos, types_->type_int(), lexer_->current_token()->value());
                 break;
             case tRATIONAL:
-                expr = new FloatExpr(pos, lexer_->current_token()->value);
+                expr = new NumberExpr(pos, types_->type_float(), lexer_->current_token()->value());
                 break;
             case tSYMBOL:
                 expr = new SymbolExpr(pos, lexer_->current_token()->atom);
@@ -1216,10 +1351,10 @@ Parser::parse_static_assert()
     if (!expr)
         return nullptr;
 
-    PoolString * text = nullptr;
+    Atom* text = nullptr;
     if (lexer_->match(',') && lexer_->need(tSTRING)) {
         auto tok = lexer_->current_token();
-        text = new PoolString(tok->data.c_str(), tok->data.size());
+        text = tok->atom;
     }
 
     lexer_->need(')');
@@ -1262,7 +1397,7 @@ Parser::var_init(int vclass)
 
     if (lexer_->match(tSTRING)) {
         auto tok = lexer_->current_token();
-        return new StringExpr(tok->start, tok->data.c_str(), tok->data.size());
+        return new StringExpr(tok->start, tok->atom);
     }
 
     // We'll check const or symbol-ness for non-sLOCALs in the semantic pass.
@@ -1274,10 +1409,12 @@ Parser::parse_new_array(const token_pos_t& pos, const TypenameInfo& rt)
 {
     std::vector<Expr*> exprs;
     do {
-        Expr* child = hier14();
+        Expr* child = nullptr;
+        if (!lexer_->match(']')) {
+            child = hier14();
+            lexer_->need(']');
+        }
         exprs.emplace_back(child);
-
-        lexer_->need(']');
     } while (lexer_->match('['));
     return new NewArrayExpr(pos, rt, exprs);
 }
@@ -1286,45 +1423,29 @@ void
 Parser::parse_post_dims(typeinfo_t* type)
 {
     std::vector<Expr*> dim_exprs;
-    bool has_dim_exprs = false;
     do {
-        type->dim.emplace_back(0);
-
         if (lexer_->match(']')) {
             dim_exprs.emplace_back(nullptr);
         } else {
-            has_dim_exprs = true;
             dim_exprs.emplace_back(hier14());
-            lexer_->need(']');
+            if (!lexer_->need(']'))
+                break;
         }
     } while (lexer_->match('['));
 
-    if (has_dim_exprs)
-        new (&type->dim_exprs) PoolArray<Expr*>(dim_exprs);
+    new (&type->dim_exprs) PoolArray<Expr*>(dim_exprs);
 }
 
 Stmt*
-Parser::parse_stmt(int* lastindent, bool allow_decl)
+Parser::parse_stmt(bool allow_decl)
 {
     if (!lexer_->freading()) {
-        error(36); /* empty statement */
+        report(36); /* empty statement */
         return nullptr;
     }
     cc_.reports()->ResetErrorFlag();
 
     int tok = lexer_->lex();
-
-    /* lexer_->lex() has set stmtindent */
-    if (lastindent && tok != tLABEL) {
-        int tabsize = cc_.options()->tabsize;
-        if (*lastindent >= 0 && *lastindent != lexer_->stmtindent() && !lexer_->indent_nowarn() &&
-            tabsize > 0)
-        {
-            error(217); /* loose indentation */
-        }
-        *lastindent = lexer_->stmtindent();
-        lexer_->indent_nowarn() = false; /* if warning was blocked, re-enable it */
-    }
 
     if (tok == tSYMBOL) {
         // We reaaaally don't have enough lookahead for this, so we cheat and try
@@ -1340,7 +1461,7 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
 
         if (is_decl) {
             if (!allow_decl) {
-                error(3);
+                report(3);
                 return nullptr;
             }
             lexer_->lexpush();
@@ -1355,13 +1476,25 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
             /* nothing */
             return nullptr;
         case tINT:
+        case tDOUBLE:
         case tVOID:
         case tCHAR:
         case tOBJECT:
             lexer_->lexpush();
             // Fall-through.
-        case tDECL:
         case tSTATIC:
+            if (tok == tSTATIC && lexer_->match(tLET)) {
+                if (!allow_decl) {
+                    report(3);
+                    return nullptr;
+                }
+                auto stmt = parse_let_decl(sSTATIC);
+                lexer_->need(tTERM);
+                return stmt;
+            }
+            [[fallthrough]];
+        case tSHARED:
+        case tDECL:
         case tNEW: {
             if (tok == tNEW && lexer_->match(tSYMBOL)) {
                 if (lexer_->peek('(')) {
@@ -1371,10 +1504,19 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
                 lexer_->lexpush(); // we lexer_->match'ed, give it back to lex for declloc
             }
             if (!allow_decl) {
-                error(3);
+                report(3);
                 return nullptr;
             }
             auto stmt = parse_local_decl(tok, tok != tDECL);
+            lexer_->need(tTERM);
+            return stmt;
+        }
+        case tLET: {
+            if (!allow_decl) {
+                report(3);
+                return nullptr;
+            }
+            auto stmt = parse_let_decl(sLOCAL);
             lexer_->need(tTERM);
             return stmt;
         }
@@ -1386,25 +1528,26 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
             return parse_enum(sLOCAL);
         case tCASE:
         case tDEFAULT:
-            error(14); /* not in switch */
+            report(14); /* not in switch */
             return nullptr;
         case '{': {
-            int save = lexer_->fline();
             if (lexer_->match('}'))
                 return new BlockStmt(lexer_->pos(), {});
-            return parse_compound(save == lexer_->fline());
+            return parse_compound();
         }
         case ';':
-            error(36); /* empty statement */
+            report(36); /* empty statement */
             return nullptr;
         case tBREAK:
         case tCONTINUE: {
             auto pos = lexer_->pos();
             lexer_->need(tTERM);
             if (!in_loop_) {
-                error(24);
+                report(24);
                 return nullptr;
             }
+            if (tok == tBREAK && in_switch_)
+                report(pos, 255);
             if (tok == tBREAK)
                 return new BreakStmt(pos);
             return new ContinueStmt(pos);
@@ -1423,14 +1566,6 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
             lexer_->need(tTERM);
             return stmt;
         }
-        case tASSERT: {
-            auto pos = lexer_->pos();
-            Expr* expr = parse_expr(true);
-            lexer_->need(tTERM);
-            if (!expr)
-                return nullptr;
-            return new AssertStmt(pos, expr);
-        }
         case tDELETE: {
             auto pos = lexer_->pos();
             Expr* expr = parse_expr(false);
@@ -1439,21 +1574,13 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
                 return nullptr;
             return new DeleteStmt(pos, expr);
         }
-        case tEXIT: {
-            auto pos = lexer_->pos();
-            Expr* expr = nullptr;
-            if (lexer_->match(tTERM)) {
-                expr = parse_expr(false);
-                lexer_->need(tTERM);
-            }
-            return new ExitStmt(pos, expr);
-        }
         case tDO: {
             auto pos = lexer_->pos();
             Stmt* stmt = nullptr;
             {
                 ke::SaveAndSet<bool> in_loop(&in_loop_, true);
-                stmt = parse_stmt(nullptr, false);
+                ke::SaveAndSet<bool> in_switch(&in_switch_, false);
+                stmt = parse_stmt(false);
             }
             lexer_->need(tWHILE);
             bool parens = lexer_->match('(');
@@ -1461,7 +1588,7 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
             if (parens)
                 lexer_->need(')');
             else
-                error(243);
+                report(243);
             lexer_->need(tTERM);
             if (!stmt || !cond)
                 return nullptr;
@@ -1473,7 +1600,8 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
             Stmt* stmt = nullptr;
             {
                 ke::SaveAndSet<bool> in_loop(&in_loop_, true);
-                stmt = parse_stmt(nullptr, false);
+                ke::SaveAndSet<bool> in_switch(&in_switch_, false);
+                stmt = parse_stmt(false);
             }
             if (!stmt || !cond)
                 return nullptr;
@@ -1485,6 +1613,37 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
             return parse_switch();
         case tSYN_PRAGMA_UNUSED:
             return parse_pragma_unused();
+        case tFUNCTION: {
+            if (!allow_decl) {
+                report(3);
+                return nullptr;
+            }
+
+            auto pos = lexer_->pos();
+            declinfo_t decl = {};
+            decl.type.is_new = true;
+            decl.type.set_type(types_->type_void());
+
+            if (!lexer_->needsymbol(&decl.name))
+                return nullptr;
+
+            // Desugar "function foo() { }" into "let foo = function () { }".
+            Atom* name = decl.name;
+            decl.name = nullptr;
+            auto fun = new FunctionDecl(pos, decl);
+            fun->set_is_stock();
+
+            if (!parse_function_impl(fun))
+                return nullptr;
+
+            // Wrap in FunctionExpr, bind to a local variable.
+            auto fun_expr = new FunctionExpr(pos, fun);
+            declinfo_t var_decl = {};
+            var_decl.type.is_new = true;
+            var_decl.type.is_auto = true;
+            var_decl.name = name;
+            return new VarDecl(pos, var_decl.name, var_decl.type, sLOCAL, VARDECL_DEFAULT, fun_expr);
+        }
         case tINCLUDE:
         case tpTRYINCLUDE:
             report(414);
@@ -1501,47 +1660,17 @@ Parser::parse_stmt(int* lastindent, bool allow_decl)
     return new ExprStmt(expr->pos(), expr);
 }
 
-Stmt*
-Parser::parse_compound(bool sameline)
-{
-    auto block_start = lexer_->fline();
+Stmt* Parser::parse_compound() {
     auto block_pos = lexer_->pos();
-
-    /* if there is more text on this line, we should adjust the statement indent */
-    if (sameline) {
-        int i;
-        const unsigned char* p = lexer_->char_stream();
-        /* go back to the opening brace */
-        while (*p != '{') {
-            assert(p > lexer_->line_start());
-            p--;
-        }
-        assert(*p == '{'); /* it should be found */
-        /* go forward, skipping white-space */
-        p++;
-        while (*p <= ' ' && *p != '\0')
-            p++;
-        assert(*p != '\0'); /* a token should be found */
-        lexer_->stmtindent() = 0;
-        for (i = 0; i < (int)(p - lexer_->line_start()); i++) {
-            int tabsize = cc_.options()->tabsize;
-            if (lexer_->line_start()[i] == '\t' && tabsize > 0)
-                lexer_->stmtindent() += (int)(tabsize - (lexer_->stmtindent() + tabsize) % tabsize);
-            else
-                lexer_->stmtindent()++;
-        }
-    }
-
-    int indent = -1;
 
     /* repeat until compound statement is closed */
     std::vector<Stmt*> stmts;
-    while (lexer_->match('}') == 0 && !cc_.must_abort()) {
+    while (!lexer_->match('}') && !cc_.must_abort()) {
         if (!lexer_->freading()) {
-            error(30, block_start); /* compound block not closed at end of file */
+            report(30) << block_pos.line; /* compound block not closed at end of file */
             break;
         }
-        if (Stmt* stmt = parse_stmt(&indent, true))
+        if (Stmt* stmt = parse_stmt(true))
             stmts.emplace_back(stmt);
     }
     return new BlockStmt(block_pos, stmts);
@@ -1552,7 +1681,7 @@ Parser::parse_local_decl(int tokid, bool autozero)
 {
     declinfo_t decl = {};
 
-    int declflags = DECLFLAG_VARIABLE | DECLFLAG_ENUMROOT;
+    int declflags = DECLFLAG_VARIABLE;
     if (tokid == tNEW || tokid == tDECL)
         declflags |= DECLFLAG_OLD;
     else if (tokid == tNEWDECL)
@@ -1563,26 +1692,57 @@ Parser::parse_local_decl(int tokid, bool autozero)
     Parser::VarParams params;
     params.vclass = (tokid == tSTATIC) ? sSTATIC : sLOCAL;
     params.autozero = autozero;
-    params.is_static = (tokid == tSTATIC);
+    if (tokid == tSTATIC)
+        params.flags |= VARDECL_STATIC;
+    if (tokid == tSHARED)
+        params.flags |= VARDECL_SHARED;
     return parse_var(&decl, params);
+}
+
+Stmt* Parser::parse_let_decl(int vclass) {
+    auto pos = lexer_->pos();
+
+    VarDeclFlags vflags = VARDECL_DEFAULT;
+    if (vclass == sLOCAL && lexer_->match(tSHARED))
+        vflags |= VARDECL_SHARED;
+
+    declinfo_t decl = {};
+    decl.type.is_new = true;
+    decl.type.is_auto = true;
+
+    if (!lexer_->needsymbol(&decl.name))
+        return nullptr;
+
+    if (!lexer_->match('=')) {
+        report(6);
+        consume_line();
+        return nullptr;
+    }
+
+    Expr* init = var_init(vclass);
+
+    if (lexer_->match(',')) {
+        report(472);
+        consume_line(false);
+    }
+
+    if (vclass == sSTATIC)
+        vflags |= VARDECL_STATIC;
+
+    return new VarDecl(pos, decl.name, decl.type, vclass, vflags, init);
 }
 
 Stmt*
 Parser::parse_if()
 {
-    auto ifindent = lexer_->stmtindent();
     auto pos = lexer_->pos();
     auto expr = parse_expr(true);
     if (!expr)
         return nullptr;
-    auto stmt = parse_stmt(nullptr, false);
+    auto stmt = parse_stmt(false);
     Stmt* else_stmt = nullptr;
     if (lexer_->match(tELSE)) {
-        /* to avoid the "dangling else" error, we want a warning if the "else"
-         * has a lower indent than the matching "if" */
-        if (lexer_->stmtindent() < ifindent && cc_.options()->tabsize > 0)
-            error(217); /* loose indentation */
-        else_stmt = parse_stmt(nullptr, false);
+        else_stmt = parse_stmt(false);
         if (!else_stmt)
             return nullptr;
     }
@@ -1627,7 +1787,7 @@ Parser::parse_for()
 
     int endtok = lexer_->match('(') ? ')' : tDO;
     if (endtok != ')')
-        error(243);
+        report(243);
 
     Stmt* init = nullptr;
     if (!lexer_->match(';')) {
@@ -1636,6 +1796,7 @@ Parser::parse_for()
         switch (tok_id) {
             case tINT:
             case tCHAR:
+            case tDOUBLE:
             case tOBJECT:
             case tVOID:
                 lexer_->lexpush();
@@ -1646,6 +1807,10 @@ Parser::parse_for()
                  */
                 // :TODO: test lexer_->need(tTERM) accepting newlines here
                 init = parse_local_decl(tok_id, true);
+                lexer_->need(';');
+                break;
+            case tLET:
+                init = parse_let_decl(sLOCAL);
                 lexer_->need(';');
                 break;
             case tSYMBOL: {
@@ -1691,7 +1856,8 @@ Parser::parse_for()
     Stmt* body = nullptr;
     {
         ke::SaveAndSet<bool> in_loop(&in_loop_, true);
-        body = parse_stmt(nullptr, false);
+        ke::SaveAndSet<bool> in_switch(&in_switch_, false);
+        body = parse_stmt(false);
     }
     if (!body)
         return nullptr;
@@ -1705,7 +1871,7 @@ Parser::parse_switch()
 
     int endtok = lexer_->match('(') ? ')' : tDO;
     if (endtok != ')')
-        error(243);
+        report(243);
 
     Expr* cond = parse_expr(false);
     lexer_->need(endtok);
@@ -1715,13 +1881,14 @@ Parser::parse_switch()
 
     endtok = '}';
     lexer_->need('{');
+    ke::SaveAndSet<bool> in_switch(&in_switch_, true);
     while (true) {
         int tok = lexer_->lex();
 
         switch (tok) {
             case tCASE: {
                 if (default_case)
-                    error(15); /* "default" case must be last in switch statement */
+                    report(15); /* "default" case must be last in switch statement */
 
                 std::vector<Expr*> exprs;
                 if (auto stmt = parse_case(&exprs)) {
@@ -1734,17 +1901,16 @@ Parser::parse_switch()
             }
             case tDEFAULT:
                 lexer_->need(':');
-                if (Stmt* stmt = parse_stmt(nullptr, false)) {
+                if (Stmt* stmt = parse_stmt(false)) {
                     if (!default_case)
                         default_case = stmt;
                     else
-                        error(16);
+                        report(16);
                 }
                 break;
             default:
                 if (tok != '}') {
-                    error(2);
-                    lexer_->indent_nowarn() = true;
+                    report(2);
                     tok = endtok;
                 }
                 break;
@@ -1770,12 +1936,12 @@ Parser::parse_case(std::vector<Expr*>* exprs)
         if (Expr* expr = hier14())
             exprs->emplace_back(expr);
         if (lexer_->match(tDBLDOT))
-            error(1, ":", "..");
+            report(1) << ":" << "..";
     } while (lexer_->match(','));
 
     lexer_->need(':');
 
-    Stmt* stmt = parse_stmt(nullptr, false);
+    Stmt* stmt = parse_stmt(false);
     if (!stmt || exprs->empty())
         return nullptr;
 
@@ -1790,6 +1956,8 @@ Parser::parse_inline_function(int tokid, const declinfo_t& decl)
 
     if (tokid == tNATIVE || tokid == tMETHODMAP)
         fun->set_is_native();
+    else if (tokid == tBUILTIN)
+        fun->set_is_builtin();
     else if (tokid == tPUBLIC)
         fun->set_is_public();
     else if (tokid == tFORWARD)
@@ -1811,12 +1979,12 @@ bool
 Parser::parse_function(FunctionDecl* fun, int tokid, bool has_this)
 {
     if (!lexer_->match('(')) {
-        error(10);
+        report(10);
         lexer_->lexclr(TRUE);
         return false;
     }
 
-    std::vector<VarDecl*> args;
+    std::vector<ArgDecl*> args;
 
     // Reserve space for |this|.
     if (has_this)
@@ -1825,23 +1993,19 @@ Parser::parse_function(FunctionDecl* fun, int tokid, bool has_this)
     parse_args(fun, &args); // eats the close paren
 
     // Copy arguments.
-    new (&fun->args()) PoolArray<VarDecl*>(args);
+    new (&fun->args()) PoolArray<ArgDecl*>(args);
 
-    if (fun->is_native()) {
-        if (fun->decl().opertok != 0) {
-            lexer_->need('=');
-            lexer_->lexpush();
-        }
+    if (fun->is_native() || fun->is_builtin()) {
         if (lexer_->match('=')) {
-            sp::Atom* ident;
-            if (lexer_->needsymbol(&ident))
-                fun->set_alias(ident);
+            report(442);
+            lexer_->match(tSYMBOL);
         }
     }
 
     switch (tokid) {
         case tNATIVE:
         case tFORWARD:
+        case tBUILTIN:
             lexer_->need(tTERM);
             return true;
         case tMETHODMAP:
@@ -1850,64 +2014,107 @@ Parser::parse_function(FunctionDecl* fun, int tokid, bool has_this)
         default:
             if (lexer_->match(';')) {
                 if (!lexer_->NeedSemicolon())
-                    error(10); /* old style prototypes used with optional semicolumns */
+                    report(10); /* old style prototypes used with optional semicolumns */
                 fun->set_is_forward();
                 return true;
             }
             break;
     }
 
-    if (lexer_->match('{'))
-        lexer_->lexpush();
-    else if (fun->decl().type.is_new)
-        lexer_->need('{');
-
-    Stmt* body = parse_stmt(nullptr, false);
-    if (!body)
+    if (!lexer_->match('{')) {
+        report(437);
         return false;
+    }
 
-    fun->set_body(BlockStmt::WrapStmt(body));
+    fun->set_body(parse_compound());
     fun->set_end_pos(lexer_->pos());
     return true;
 }
 
-void
-Parser::parse_args(FunctionDecl* fun, std::vector<VarDecl*>* args)
+Expr* Parser::parse_function_expr() {
+    auto pos = lexer_->pos();
+
+    declinfo_t decl = {};
+    decl.type.is_new = true;
+    decl.type.set_type(types_->type_void());
+
+    lexer_->matchsymbol(&decl.name);
+
+    auto fun = new FunctionDecl(pos, decl);
+    fun->set_is_stock();
+
+    if (!parse_function_impl(fun))
+        return nullptr;
+    return new FunctionExpr(pos, fun);
+}
+
+bool Parser::parse_function_impl(FunctionDecl* fun)
 {
+    if (!lexer_->match('(')) {
+        report(10);
+        return false;
+    }
+
+    std::vector<ArgDecl*> args;
+    parse_args(fun, &args);
+    new (&fun->args()) PoolArray<ArgDecl*>(args);
+
+    if (lexer_->match(tARROW)) {
+        TypenameInfo ret_type;
+        if (parse_new_typename(nullptr, &ret_type))
+            fun->mutable_type_info().set_type(ret_type);
+        else
+            fun->mutable_type_info().set_type(types_->type_void());
+    } else {
+        fun->mutable_type_info().set_type(types_->type_void());
+    }
+
+    if (!lexer_->match('{')) {
+        report(437);
+        return false;
+    }
+
+    fun->set_body(parse_compound());
+    return true;
+}
+
+void Parser::parse_args(FunctionDecl* fun, std::vector<ArgDecl*>* args) {
     if (lexer_->match(')'))
         return;
 
+    bool is_variadic = false;
     do {
         auto pos = lexer_->pos();
 
+        VarDeclFlags arg_flags = VARDECL_DEFAULT;
+        if (lexer_->match(tSHARED))
+            report(pos, 483);
+
         declinfo_t decl = {};
-        if (!parse_decl(&decl, DECLFLAG_ARGUMENT | DECLFLAG_ENUMROOT))
+        if (!parse_decl(&decl, DECLFLAG_ARGUMENT))
             continue;
 
-        if (decl.type.ident == iVARARGS) {
-            if (fun->IsVariadic())
-                error(401);
+        if (decl.type.is_varargs) {
+            if (is_variadic)
+                report(401);
+            is_variadic = true;
 
-            auto p = new VarDecl(pos, gAtoms.add("..."), decl.type, sARGUMENT, false, false,
-                                 false, nullptr);
+            auto p = new ArgDecl(pos, cc_.atom("..."), decl.type, sARGUMENT, arg_flags, nullptr);
             args->emplace_back(p);
             continue;
         }
 
-        if (fun->IsVariadic())
-            error(402);
+        if (is_variadic)
+            report(402);
 
         Expr* init = nullptr;
         if (lexer_->match('='))
             init = var_init(sARGUMENT);
 
         if (fun->args().size() >= SP_MAX_CALL_ARGUMENTS)
-            error(45);
-        if (decl.name->chars()[0] == PUBLIC_CHAR)
-            report(56) << decl.name; // function arguments cannot be public
+            report(45);
 
-        auto p = new VarDecl(pos, decl.name, decl.type, sARGUMENT, false, false,
-                             false, init);
+        auto p = new ArgDecl(pos, decl.name, decl.type, sARGUMENT, arg_flags, init);
         args->emplace_back(p);
     } while (lexer_->match(','));
 
@@ -1920,7 +2127,7 @@ Parser::parse_methodmap()
 {
     auto pos = lexer_->pos();
 
-    sp::Atom* ident;
+    Atom* ident;
     lexer_->needsymbol(&ident);
 
     auto name_atom = ident;
@@ -1929,7 +2136,7 @@ Parser::parse_methodmap()
 
     bool nullable = lexer_->match(tNULLABLE);
 
-    sp::Atom* extends = nullptr;
+    Atom* extends = nullptr;
     if (lexer_->match('<') && lexer_->needsymbol(&ident))
         extends = ident;
 
@@ -1937,25 +2144,31 @@ Parser::parse_methodmap()
 
     lexer_->need('{');
 
-    std::vector<MethodmapMethod*> methods;
-    std::vector<MethodmapProperty*> props;
+    std::vector<MemberFunctionDecl*> methods;
+    std::vector<PropertyDecl*> props;
     while (!lexer_->match('}')) {
         bool ok = true;
-        int tok_id = lexer_->lex();
-        if (tok_id == tPUBLIC) {
-            auto method = parse_methodmap_method(decl);
-            if (method)
-                methods.emplace_back(method);
-            else
-                ok = false;
-        } else if (tok_id == tSYMBOL && lexer_->current_token()->atom->str() == "property") {
-            auto prop = parse_methodmap_property(decl);
+        bool is_static = lexer_->match(tSTATIC);
+        if (match_property_keyword()) {
+            auto prop = parse_layout_property(decl, is_static);
             if (prop)
                 props.emplace_back(prop);
             else
                 ok = false;
+        } else if (!is_static && lexer_->match(tPUBLIC)) {
+            auto method = parse_layout_method(decl);
+            if (method)
+                methods.emplace_back(method);
+            else
+                ok = false;
         } else {
-            error(124);
+            // consume_line() stops at a terminator without eating it, so
+            // error recovery would make no progress unless we lex what we
+            // failed to match.  this also ensures the report() call has the
+            // right token.
+            lexer_->lex();
+            report(124);
+            ok = false;
         }
         if (!ok) {
             if (!consume_line())
@@ -1964,31 +2177,41 @@ Parser::parse_methodmap()
         }
     }
 
-    new (&decl->methods()) PoolArray<MethodmapMethod*>(methods);
-    new (&decl->properties()) PoolArray<MethodmapProperty*>(props);
+    new (&decl->methods()) PoolArray<MemberFunctionDecl*>(methods);
+    new (&decl->properties()) PoolArray<PropertyDecl*>(props);
 
     lexer_->require_newline(TerminatorPolicy::NewlineOrSemicolon);
     return decl;
 }
 
-MethodmapMethod*
-Parser::parse_methodmap_method(MethodmapDecl* map)
+MemberFunctionDecl* Parser::parse_layout_method(LayoutDecl* parent)
 {
     auto pos = lexer_->pos();
+    auto is_methodmap = parent->as<MethodmapDecl>();
+
+    bool is_private = false;
+    if (!is_methodmap) {
+        is_private = lexer_->match(tPRIVATE);
+        if (!is_private)
+            lexer_->match(tPUBLIC);
+    }
+    // For methodmaps, tPUBLIC was already consumed by parse_methodmap() dispatch.
 
     bool is_static = lexer_->match(tSTATIC);
     bool is_native = lexer_->match(tNATIVE);
+    if (is_native && !is_methodmap)
+        report(pos, 479);
 
-    sp::Atom* symbol = nullptr;
+    bool is_dtor = false;
+    if (is_methodmap)
+        is_dtor = lexer_->match('~');
+
+    Atom* symbol = nullptr;
     full_token_t symbol_tok;
     if (lexer_->matchsymbol(&symbol))
         symbol_tok = *lexer_->current_token();
 
-    if (lexer_->match('~'))
-        error(118);
-
     declinfo_t ret_type = {};
-
     if (symbol && lexer_->match('(')) {
         // ::= ident '('
 
@@ -2011,16 +2234,22 @@ Parser::parse_methodmap_method(MethodmapDecl* map)
         // Now, we should get an identifier.
         if (!lexer_->needsymbol(&symbol))
             return nullptr;
-
-        ret_type.type.ident = iVARIABLE;
     }
     ret_type.name = symbol;
 
     // Build a new symbol. Construct a temporary name including the class.
-    auto fullname = ke::StringPrintf("%s.%s", map->name()->chars(), symbol->chars());
-    auto fqn = gAtoms.add(fullname);
+    auto fullname = ke::StringPrintf("%s.%s", parent->name()->chars(), symbol->chars());
+    auto fqn = cc_.atom(fullname);
 
-    auto fun = new FunctionDecl(pos, ret_type);
+    auto is_ctor = false;
+    if (is_methodmap)
+        is_ctor = (!is_dtor && is_methodmap->name() == symbol);
+
+    auto fun = new MemberFunctionDecl(pos, parent, ret_type, is_ctor, is_dtor);
+    if (is_static)
+        fun->set_is_static();
+    if (is_private)
+        fun->set_is_private();
     fun->set_name(fqn);
 
     if (is_native)
@@ -2028,67 +2257,100 @@ Parser::parse_methodmap_method(MethodmapDecl* map)
     else
         fun->set_is_stock();
 
+    if (is_ctor && ret_type.type.bindable()) {
+        // Keep parsing, as long as we abort before name resolution it's fine.
+        report(fun, 434);
+    }
+
     bool has_this = false;
-    if (ret_type.type.ident != 0 && !is_static)
+    if (is_dtor || (ret_type.type.bindable() && !is_static))
         has_this = true;
 
-    ke::SaveAndSet<int> require_newdecls(&lexer_->require_newdecls(), TRUE);
+    ke::SaveAndSet<bool> require_newdecls(&lexer_->require_newdecls(), true);
     if (!parse_function(fun, is_native ? tMETHODMAP : 0, has_this))
         return nullptr;
-
-    // Use the short name for the function decl
-    auto method = new MethodmapMethod;
-    method->is_static = is_static;
-    method->decl = fun;
 
     if (is_native)
         lexer_->require_newline(TerminatorPolicy::Semicolon);
     else
         lexer_->require_newline(TerminatorPolicy::Newline);
-    return method;
+    return fun;
 }
 
-MethodmapProperty*
-Parser::parse_methodmap_property(MethodmapDecl* map)
-{
-    auto prop = new MethodmapProperty;
-    prop->pos = lexer_->pos();
+bool Parser::match_property_keyword() {
+    int tok_id = lexer_->lex();
+    if (tok_id == tSYMBOL) {
+        auto tok = lexer_->current_token();
+        if (tok->atom == property_atom_)
+            return true;
+    }
+    lexer_->lexpush();
+    return false;
+}
 
-    if (!parse_new_typeexpr(&prop->type, nullptr, 0))
+PropertyDecl*
+Parser::parse_layout_property(LayoutDecl* parent, bool is_static)
+{
+    auto pos = lexer_->pos();
+
+    typeinfo_t type{};
+    if (!parse_new_typeexpr(&type, nullptr, 0))
         return nullptr;
 
-    sp::Atom* ident;
+    Atom* ident;
     if (!lexer_->needsymbol(&ident))
         return nullptr;
     if (!lexer_->need('{'))
         return nullptr;
 
-    prop->name = ident;
+    AutoCountErrors errors;
 
+    MemberFunctionDecl* getter = nullptr;
+    MemberFunctionDecl* setter = nullptr;
     while (!lexer_->match('}')) {
-        if (!parse_methodmap_property_accessor(map, prop))
+        if (!parse_property_accessor(parent, ident, type, is_static, &getter, &setter))
             lexer_->lexclr(TRUE);
+        if (!lexer_->freading()) {
+            if (errors.ok())
+                lexer_->need('}');
+            break;
+        }
     }
 
     lexer_->require_newline(TerminatorPolicy::Newline);
-    return prop;
+    return new PropertyDecl(pos, ident, type, getter, setter, is_static);
 }
 
-bool
-Parser::parse_methodmap_property_accessor(MethodmapDecl* map, MethodmapProperty* prop)
+bool Parser::parse_property_accessor(LayoutDecl* parent, Atom* name,
+                                     const typeinfo_t& type, bool is_static,
+                                     MemberFunctionDecl** out_getter,
+                                     MemberFunctionDecl** out_setter)
 {
     bool is_native = false;
+    bool is_private = false;
     auto pos = lexer_->pos();
+    auto is_methodmap = parent->as<MethodmapDecl>();
 
-    lexer_->need(tPUBLIC);
+    if (is_methodmap) {
+        lexer_->need(tPUBLIC);
+    } else {
+        is_private = lexer_->match(tPRIVATE);
+        if (!is_private)
+            lexer_->match(tPUBLIC);
+    }
 
-    sp::Atom* ident;
+    Atom* ident;
     if (!lexer_->matchsymbol(&ident)) {
         if (!lexer_->match(tNATIVE)) {
             report(125);
             return false;
         }
+
         is_native = true;
+
+        if (!is_methodmap)
+            report(pos, 479);
+
         if (!lexer_->needsymbol(&ident))
             return false;
     }
@@ -2102,42 +2364,44 @@ Parser::parse_methodmap_property_accessor(MethodmapDecl* map, MethodmapProperty*
     }
 
     declinfo_t ret_type = {};
-    if (getter) {
-        ret_type.type = prop->type;
-    } else {
-        ret_type.type.set_tag(types_->tag_void());
-        ret_type.type.ident = iVARIABLE;
-    }
+    if (getter)
+        ret_type.type = type;
+    else
+        ret_type.type.set_type(types_->type_void());
 
-    auto fun = new FunctionDecl(pos, ret_type);
-    std::string tmpname = map->name()->str() + "." + prop->name->str();
+    auto fun = new MemberFunctionDecl(pos, parent, ret_type);
+    if (is_private)
+        fun->set_is_private();
+    if (is_static)
+        fun->set_is_static();
+    std::string tmpname = parent->name()->str() + "." + name->str();
     if (getter)
         tmpname += ".get";
     else
         tmpname += ".set";
-    fun->set_name(gAtoms.add(tmpname));
+    fun->set_name(cc_.atom(tmpname));
 
     if (is_native)
         fun->set_is_native();
     else
         fun->set_is_stock();
 
-    if (!parse_function(fun, is_native ? tMETHODMAP : 0, true))
+    if (!parse_function(fun, is_native ? tMETHODMAP : 0, !is_static))
         return false;
 
-    if (getter && prop->getter) {
-        report(126) << "getter" << prop->name;
+    if (getter && *out_getter) {
+        report(126) << "getter" << name;
         return false;
     }
-    if (setter && prop->setter) {
-        report(126) << "setter" << prop->name;
+    if (setter && *out_setter) {
+        report(126) << "setter" << name;
         return false;
     }
 
     if (getter)
-        prop->getter = fun;
+        *out_getter = fun;
     else
-        prop->setter = fun;
+        *out_setter = fun;
 
     if (is_native)
         lexer_->require_newline(TerminatorPolicy::Semicolon);
@@ -2148,14 +2412,18 @@ Parser::parse_methodmap_property_accessor(MethodmapDecl* map, MethodmapProperty*
 
 // Consumes a line, returns FALSE if EOF hit.
 bool
-Parser::consume_line()
+Parser::consume_line(bool consume_term)
 {
     // First check for EOF.
     if (lexer_->lex() == 0)
         return false;
     lexer_->lexpush();
 
-    while (!lexer_->match(tTERM)) {
+    while (true) {
+        if (!consume_term && lexer_->peek(tTERM))
+            break;
+        if (lexer_->match(tTERM))
+            break;
         // Check for EOF.
         if (lexer_->lex() == 0)
             return false;
@@ -2164,22 +2432,26 @@ Parser::consume_line()
 }
 
 /**
- * function-type ::= "(" function-type-inner ")"
- *                 | function-type-inner
- * function-type-inner ::= "function" type-expr "(" new-style-args ")"
+ * function-type ::= closure-function-type
+ *                 | static-function-type
+ * closure-function-type ::= "(" new-style-args ")" closure-return?
+ * closure-return ::= "->" type-expr
+ * static-function-type ::= "function" type-expr "(" new-style-args ")"
  */
-TypedefInfo*
-Parser::parse_function_type()
-{
-    int lparen = lexer_->match('(');
-    if (!lexer_->need(tFUNCTION))
-        return nullptr;
+TypedefInfo* Parser::parse_function_type() {
+    bool closure = lexer_->peek('(');
 
     auto info_pos = lexer_->pos();
     TypenameInfo ret_type;
     std::vector<declinfo_t*> args;
 
-    parse_new_typename(nullptr, &ret_type);
+    if (!closure) {
+        // Legacy function type.
+        if (!lexer_->need(tFUNCTION))
+            return nullptr;
+
+        parse_new_typename(nullptr, &ret_type);
+    }
 
     if (!lexer_->need('(')) {
         // If this was an accidental name, skip it (but keep error).
@@ -2192,7 +2464,7 @@ Parser::parse_function_type()
 
     while (!lexer_->match(')')) {
         auto decl = cc_.allocator().alloc<declinfo_t>();
-        decl->type.ident = iVARIABLE;
+        new (decl) declinfo_t();
 
         parse_new_decl(decl, nullptr, DECLFLAG_ARGUMENT);
 
@@ -2211,13 +2483,20 @@ Parser::parse_function_type()
     if (args.size() >= SP_MAX_EXEC_PARAMS)
         report(45);
 
-    if (lparen)
-        lexer_->need(')');
+    if (closure) {
+        if (lexer_->match(tARROW)) {
+            parse_new_typename(nullptr, &ret_type);
+        } else {
+            ret_type = TypenameInfo(types_->type_void());
+        }
+    }
 
     lexer_->require_newline(TerminatorPolicy::Semicolon);
     cc_.reports()->ResetErrorFlag();
 
-    return new TypedefInfo(info_pos, ret_type, args);
+    FunctionType::Convention conv = closure ? FunctionType::Typed : FunctionType::Legacy;
+
+    return new TypedefInfo(info_pos, ret_type, args, conv);
 }
 
 // Parse a declaration.
@@ -2229,9 +2508,7 @@ Parser::parse_function_type()
 bool
 Parser::parse_decl(declinfo_t* decl, int flags)
 {
-    sp::Atom* ident = nullptr;
-
-    decl->type.ident = iVARIABLE;
+    Atom* ident = nullptr;
 
     // Match early varargs as old decl.
     if (lexer_->peek(tELLIPS))
@@ -2254,14 +2531,14 @@ Parser::parse_decl(declinfo_t* decl, int flags)
         return parse_old_decl(decl, flags);
 
     // Another dead giveaway is there being a label or typeless operator.
-    if (lexer_->peek(tLABEL) || lexer_->peek(tOPERATOR))
+    if (lexer_->peek(tLABEL))
         return parse_old_decl(decl, flags);
 
     // Otherwise, we have to eat a symbol to tell.
     if (lexer_->matchsymbol(&ident)) {
         auto ident_tok = *lexer_->current_token();
 
-        if (lexer_->peek(tSYMBOL) || lexer_->peek(tOPERATOR) || lexer_->peek('&') || lexer_->peek(tELLIPS)) {
+        if (lexer_->peek(tSYMBOL) || lexer_->peek('&') || lexer_->peek(tELLIPS)) {
             // A new-style declaration only allows array dims or a symbol name, so
             // this is a new-style declaration.
             return parse_new_decl(decl, &ident_tok, flags);
@@ -2274,21 +2551,19 @@ Parser::parse_decl(declinfo_t* decl, int flags)
             //    "y[],"  (old-style)
             parse_post_array_dims(decl, flags);
 
-            if (lexer_->match(tSYMBOL) || lexer_->match('&')) {
-                // This must be a newdecl, "x[] y" or "x[] &y", the latter of which
-                // is illegal, but we flow it through the right path anyway.
-                lexer_->lexpush();
+            if (lexer_->peek(tSYMBOL)) {
+                // This is a new-style declaration.
                 fix_mispredicted_postdims(decl);
                 return parse_new_decl(decl, &ident_tok, flags);
             }
 
             if (lexer_->require_newdecls())
-                error(147);
+                report(147);
 
             // The most basic - "x[]" and that's it. Well, we know it has no tag and
             // we know its name. We might as well just complete the entire decl.
             decl->name = ident;
-            decl->type.set_tag(0);
+            decl->type.set_type(types_->type_int());
             return true;
         }
 
@@ -2301,30 +2576,22 @@ Parser::parse_decl(declinfo_t* decl, int flags)
     return parse_new_decl(decl, NULL, flags);
 }
 
-void
-Parser::fix_mispredicted_postdims(declinfo_t* decl)
-{
+void Parser::fix_mispredicted_postdims(declinfo_t* decl) {
     assert(decl->type.has_postdims);
-    assert(decl->type.ident == iARRAY);
 
     decl->type.has_postdims = false;
 
-    // We got a declaration like:
-    //      int[3] x;
+    // Check for a declaration like:
+    //
+    //      Blah[3] x;
     //
     // This is illegal, so report it now, and strip dim_exprs.
-    if (!decl->type.dim_exprs.empty()) {
-        for (int i = 0; i < decl->type.dim_exprs.size(); i++) {
-            if (decl->type.dim_exprs[i]) {
-                report(decl->type.dim_exprs[i]->pos(), 101);
-                break;
-            }
+    for (size_t i = 0; i < decl->type.dim_exprs.size(); i++) {
+        if (decl->type.dim_exprs[i]) {
+            report(decl->type.dim_exprs[i]->pos(), 101);
+            break;
         }
-        decl->type.dim_exprs = {};
     }
-
-    // If has_postdims is false, we never want to report an iARRAY.
-    decl->type.ident = iREFARRAY;
 }
 
 bool
@@ -2334,37 +2601,39 @@ Parser::parse_old_decl(declinfo_t* decl, int flags)
 
     if (lexer_->match(tCONST)) {
         if (type->is_const)
-            error(138);
+            report(138);
         type->is_const = true;
     }
 
-    TypenameInfo ti = TypenameInfo(0);
+    TypenameInfo ti = TypenameInfo(types_->type_int());
 
     int numtags = 0;
     if (flags & DECLFLAG_ARGUMENT) {
         if (lexer_->match('&'))
-            type->ident = iREFERENCE;
+            type->reference = true;
 
         // grammar for multitags is:
         //   multi-tag ::= '{' (symbol (',' symbol)*)? '}' ':'
         if (lexer_->match('{')) {
-            while (true) {
+            while (lexer_->freading()) {
                 if (!lexer_->match('_')) {
                     // If we don't get the magic tag '_', then we should have a symbol.
-                    sp::Atom* name;
-                    if (lexer_->needsymbol(&name))
-                        ti = TypenameInfo(name, true);
+                    Atom* name;
+                    if (!lexer_->needsymbol(&name))
+                        break;
+                    ti = TypenameInfo(name, true);
                 }
                 numtags++;
 
                 if (lexer_->match('}'))
                     break;
-                lexer_->need(',');
+                if (!lexer_->need(','))
+                    break;
             }
             lexer_->need(':');
         }
         if (numtags > 1)
-            error(158);
+            report(158);
     }
 
     if (numtags == 0) {
@@ -2376,45 +2645,38 @@ Parser::parse_old_decl(declinfo_t* decl, int flags)
     type->set_type(ti);
 
     if (lexer_->require_newdecls())
-        error(147);
+        report(147);
 
     // Look for varargs and end early.
     if (lexer_->match(tELLIPS)) {
-        type->ident = iVARARGS;
+        type->is_varargs = true;
         return TRUE;
     }
 
     if (flags & DECLMASK_NAMED_DECL) {
-        if ((flags & DECLFLAG_MAYBE_FUNCTION) && lexer_->match(tOPERATOR)) {
-            decl->opertok = operatorname(&decl->name);
-            if (decl->opertok == 0)
-                decl->name = gAtoms.add("__unknown__");
-        } else {
-            if (!lexer_->peek(tSYMBOL)) {
-                extern const char* sc_tokens[];
-                int tok_id = lexer_->lex();
-                switch (tok_id) {
-                    case tOBJECT:
-                    case tCHAR:
-                    case tVOID:
-                    case tINT:
-                        if (lexer_->peek(tSYMBOL)) {
-                            error(143);
-                        } else {
-                            error(157, sc_tokens[tok_id - tFIRST]);
-                            decl->name = gAtoms.add(sc_tokens[tok_id - tFIRST]);
-                        }
-                        break;
-                    default:
-                        lexer_->lexpush();
-                        break;
-                }
+        if (!lexer_->peek(tSYMBOL)) {
+            int tok_id = lexer_->lex();
+            switch (tok_id) {
+                case tOBJECT:
+                case tCHAR:
+                case tVOID:
+                case tINT:
+                    if (lexer_->peek(tSYMBOL)) {
+                        report(143);
+                    } else {
+                        report(157) << get_token_string(tok_id);
+                        decl->name = cc_.atom(get_token_string(tok_id));
+                    }
+                    break;
+                default:
+                    lexer_->lexpush();
+                    break;
             }
-            lexer_->needsymbol(&decl->name);
         }
+        lexer_->needsymbol(&decl->name);
     }
 
-    if ((flags & DECLMASK_NAMED_DECL) && !decl->opertok) {
+    if (flags & DECLMASK_NAMED_DECL) {
         if (lexer_->match('['))
             parse_post_array_dims(decl, flags);
     }
@@ -2432,34 +2694,27 @@ Parser::parse_new_decl(declinfo_t* decl, const full_token_t* first, int flags)
 
     if (flags & DECLMASK_NAMED_DECL) {
         if ((flags & DECLFLAG_ARGUMENT) && lexer_->match(tELLIPS)) {
-            decl->type.ident = iVARARGS;
+            decl->type.is_varargs = true;
             return true;
         }
 
-        if ((flags & DECLFLAG_MAYBE_FUNCTION) && lexer_->match(tOPERATOR)) {
-            decl->opertok = operatorname(&decl->name);
-            if (decl->opertok == 0)
-                decl->name = gAtoms.add("__unknown__");
-        } else {
-            lexer_->needsymbol(&decl->name);
-        }
+        lexer_->needsymbol(&decl->name);
     }
 
     if (flags & DECLMASK_NAMED_DECL) {
         if (lexer_->match('[')) {
-            if (decl->type.numdim() == 0)
+            if (decl->type.dim_exprs.empty())
                 parse_post_array_dims(decl, flags);
             else
-                error(121);
+                report(121);
         }
     }
 
-    rewrite_type_for_enum_struct(&decl->type);
     return true;
 }
 
 int
-Parser::operatorname(sp::Atom** name)
+Parser::operatorname(Atom** name)
 {
     /* check the operator */
     int opertok = lexer_->lex();
@@ -2476,57 +2731,34 @@ Parser::operatorname(sp::Atom** name)
         case '=':
         {
             char str[] = {(char)opertok, '\0'};
-            *name = gAtoms.add(str);
+            *name = cc_.atom(str);
             break;
         }
         case tINC:
-            *name = gAtoms.add("++");
+            *name = cc_.atom("++");
             break;
         case tDEC:
-            *name = gAtoms.add("--");
+            *name = cc_.atom("--");
             break;
         case tlEQ:
-            *name = gAtoms.add("==");
+            *name = cc_.atom("==");
             break;
         case tlNE:
-            *name = gAtoms.add("!=");
+            *name = cc_.atom("!=");
             break;
         case tlLE:
-            *name = gAtoms.add("<=");
+            *name = cc_.atom("<=");
             break;
         case tlGE:
-            *name = gAtoms.add(">=");
+            *name = cc_.atom(">=");
             break;
         default:
-            *name = gAtoms.add("");
-            error(7); /* operator cannot be redefined (or bad operator name) */
+            *name = cc_.atom("");
+            report(7); /* operator cannot be redefined (or bad operator name) */
             return 0;
     }
 
     return opertok;
-}
-
-void
-Parser::rewrite_type_for_enum_struct(typeinfo_t* info)
-{
-    Type* type = types_->find(info->declared_tag);
-    symbol* enum_type = type->asEnumStruct();
-    if (!enum_type)
-        return;
-
-    // Note that the size here is incorrect. It's fixed up in initials() by
-    // parse_var_decl. Unfortunately type->size is difficult to remove because
-    // it can't be recomputed from array sizes (yet), in the case of
-    // initializers with inconsistent final arrays. We could set it to
-    // anything here, but we follow what parse_post_array_dims() does.
-    info->set_tag(0);
-    info->dim.emplace_back(enum_type->addr());
-    assert(info->declared_tag == enum_type->tag);
-
-    if (info->ident != iARRAY && info->ident != iREFARRAY) {
-        info->ident = iARRAY;
-        info->has_postdims = true;
-    }
 }
 
 bool
@@ -2535,20 +2767,12 @@ Parser::reparse_new_decl(declinfo_t* decl, int flags)
     if (lexer_->match(tSYMBOL))
         decl->name = lexer_->current_token()->atom;
 
-    if (decl->type.declared_tag && !decl->type.tag()) {
-        assert(decl->type.numdim() > 0);
-        decl->type.dim.pop_back();
-    }
-
-    decl->type.dim_exprs = {};
-
     if (decl->type.has_postdims) {
         // We have something like:
         //    int x[], y...
         //
         // Reset the fact that we saw an array.
-        decl->type.dim.clear();
-        decl->type.ident = iVARIABLE;
+        decl->type.dim_exprs = {};
         decl->type.has_postdims = false;
         if (lexer_->match('[')) {
             // int x[], y[]
@@ -2557,26 +2781,25 @@ Parser::reparse_new_decl(declinfo_t* decl, int flags)
         }
     } else {
         if (lexer_->match('[')) {
-            if (decl->type.numdim() > 0) {
+            if (!decl->type.dim_exprs.empty()) {
                 // int[] x, y[]
                 //           ^-- not allowed
-                error(121);
+                report(121);
             }
 
             // int x, y[]
             //         ^-- parse this
             parse_post_array_dims(decl, flags);
-        } else if (decl->type.numdim()) {
+        } else if (!decl->type.dim_exprs.empty()) {
             // int[] x, y
             //          ^-- still an array, because the type is int[]
             //
             // Dim count should be 0 but we zap it anyway.
-            for (auto& dim : decl->type.dim)
-                dim = 0;
+            for (auto& expr : decl->type.dim_exprs)
+                expr = nullptr;
         }
     }
 
-    rewrite_type_for_enum_struct(&decl->type);
     return true;
 }
 
@@ -2586,7 +2809,6 @@ Parser::reparse_old_decl(declinfo_t* decl, int flags)
     bool is_const = decl->type.is_const;
 
     *decl = {};
-    decl->type.ident = iVARIABLE;
     decl->type.is_const = is_const;
 
     return parse_old_decl(decl, flags);
@@ -2598,14 +2820,11 @@ Parser::parse_post_array_dims(declinfo_t* decl, int flags)
     typeinfo_t* type = &decl->type;
 
     // Illegal declaration (we'll have a name since ref requires decl).
-    if (type->ident == iREFERENCE)
+    if (type->reference)
         report(67) << decl->name;
 
     parse_post_dims(type);
 
-    // We can't deduce iARRAY vs iREFARRAY until the analysis phase. Start with
-    // iARRAY for now.
-    decl->type.ident = iARRAY;
     decl->type.has_postdims = TRUE;
 }
 
@@ -2621,7 +2840,7 @@ Parser::parse_new_typeexpr(typeinfo_t* type, const full_token_t* first, int flag
 
     if (tok.id == tCONST) {
         if (type->is_const)
-            error(138);
+            report(138);
         type->is_const = true;
         tok = lexer_->lex_tok();
     }
@@ -2632,35 +2851,32 @@ Parser::parse_new_typeexpr(typeinfo_t* type, const full_token_t* first, int flag
     type->set_type(ti);
 
     // Note: we could have already filled in the prefix array bits, so we check
-    // that ident != iARRAY before looking for an open bracket.
-    if (type->ident != iARRAY && lexer_->match('[')) {
+    // whether we already have dimensions before parsing more.
+    if (type->dim_exprs.empty() && lexer_->match('[')) {
+        std::vector<Expr*> dims;
         do {
-            type->dim.emplace_back(0);
+            dims.emplace_back(nullptr);
             if (!lexer_->match(']')) {
-                error(101);
+                report(101);
 
                 // Try to eat a close bracket anyway.
                 hier14();
                 lexer_->match(']');
             }
         } while (lexer_->match('['));
-        type->ident = iREFARRAY;
+        new (&type->dim_exprs) PoolArray<Expr*>(dims);
     }
 
     if (flags & DECLFLAG_ARGUMENT) {
         if (lexer_->match('&')) {
-            if (type->ident == iARRAY || type->ident == iREFARRAY)
-                error(137);
+            if (!type->dim_exprs.empty())
+                report(137);
             else
-                type->ident = iREFERENCE;
+                type->reference = true;
         }
     }
 
-    // We're not getting another chance to do enum struct desugaring, since our
-    // caller is not looking for a declaration. Do it now.
-    if (!flags)
-        rewrite_type_for_enum_struct(type);
-
+    type->is_new = true;
     return true;
 }
 
@@ -2676,53 +2892,81 @@ Parser::parse_new_typename(const full_token_t* tok, TypenameInfo* out)
 
     switch (tok->id) {
         case tINT:
-            *out = TypenameInfo{0};
+            *out = TypenameInfo{types_->type_int()};
+            return true;
+        case tDOUBLE:
+            *out = TypenameInfo{types_->type_double()};
+            return true;
+        case tINT8:
+            *out = TypenameInfo{types_->type_int8()};
+            return true;
+        case tINT16:
+            *out = TypenameInfo{types_->type_int16()};
+            return true;
+        case tINT64:
+            *out = TypenameInfo{types_->type_int64()};
             return true;
         case tCHAR:
-            *out = TypenameInfo{pc_tag_string};
+            *out = TypenameInfo{types_->type_char()};
             return true;
         case tVOID:
-            *out = TypenameInfo{types_->tag_void()};
+            *out = TypenameInfo{types_->type_void()};
             return true;
         case tOBJECT:
-            *out = TypenameInfo{types_->tag_object()};
+            *out = TypenameInfo{types_->type_object()};
             return true;
         case tLABEL:
         case tSYMBOL:
             if (tok->id == tLABEL)
-                error(120);
-            if (tok->atom->str() == "float") {
-                *out = TypenameInfo{sc_rationaltag};
+                report(120);
+            if (tok->atom == float_atom_) {
+                *out = TypenameInfo{types_->type_float()};
                 return true;
             }
-            if (tok->atom->str() == "bool") {
-                *out = TypenameInfo{pc_tag_bool};
+            if (tok->atom == bool_atom_) {
+                *out = TypenameInfo{types_->type_bool()};
                 return true;
             }
-            if (tok->atom->str() == "Float") {
-                error(98, "Float", "float");
-                *out = TypenameInfo{sc_rationaltag};
+            if (tok->atom == float_tag_atom_) {
+                report(98) << "Float" << "float";
+                *out = TypenameInfo{types_->type_float()};
                 return true;
             }
-            if (tok->atom->str() == "String") {
-                error(98, "String", "char");
-                *out = TypenameInfo{pc_tag_string};
+            if (tok->atom == string_tag_atom_) {
+                report(98) << "String" << "char";
+                *out = TypenameInfo{types_->type_string()};
                 return true;
             }
-            if (tok->atom->str() == "_") {
-                error(98, "_", "int");
-                *out = TypenameInfo{0};
+            if (tok->atom == underscore_atom_) {
+                report(98) << "_" << "int";
+                *out = TypenameInfo{types_->type_int()};
                 return true;
             }
-            if (tok->atom->str() == "any") {
-                *out = TypenameInfo(types_->tag_any());
+            if (tok->atom == any_atom_) {
+                *out = TypenameInfo(types_->type_any());
+                return true;
+            }
+            if (tok->atom == intptr_atom_) {
+                *out = TypenameInfo{types_->type_intptr()};
+                return true;
+            }
+            if (tok->atom == int8_atom_) {
+                *out = TypenameInfo{types_->type_int8()};
+                return true;
+            }
+            if (tok->atom == int16_atom_) {
+                *out = TypenameInfo{types_->type_int16()};
+                return true;
+            }
+            if (tok->atom == int64_atom_) {
+                *out = TypenameInfo{types_->type_int64()};
                 return true;
             }
             *out = TypenameInfo(tok->atom, tok->id == tLABEL);
             return true;
     }
 
-    error(122);
+    report(122);
     return false;
 }
 
@@ -2750,3 +2994,6 @@ Parser::nextop(int* opidx, const int* list)
     }
     return FALSE; /* entire list scanned, nothing found */
 }
+
+} // namespace cc
+} // namespace sp

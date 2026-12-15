@@ -1,31 +1,26 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
 //
-//  Copyright (c) AlliedModders LLC 2021
-//  Copyright (c) ITB CompuPhase, 1997-2006
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
+// Copyright (c) 2021-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2006
 //
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
 #pragma once
 
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
+#include "coercion-rules.h"
 #include "compile-context.h"
+#include "errors.h"
+#include "ir-node.h"
 #include "sc.h"
+#include "scopes.h"
 #include "parse-node.h"
+
+namespace sp {
+namespace cc {
 
 class AutoCreateScope;
 class Semantics;
@@ -42,15 +37,21 @@ class SemaContext
         cc_.set_sema(this);
         scope_ = cc_.globals();
     }
-    SemaContext(SemaContext& parent, symbol* func, FunctionDecl* func_node)
+
+    SemaContext(SemaContext& parent, FunctionDecl* func)
       : cc_(parent.cc_),
+        outer_(&parent),
         sema_(parent.sema()),
         scope_(parent.scope_),
         func_(func),
-        func_node_(func_node)
+        preprocessing_(parent.preprocessing())
     {
         cc_prev_sc_ = cc_.sema();
         cc_.set_sema(this);
+        if (parent.func() != nullptr) {
+            while (scope_ && !scope_->IsGlobalOrFileStatic())
+                scope_ = scope_->parent();
+        }
     }
 
     ~SemaContext() {
@@ -60,8 +61,8 @@ class SemaContext
     CompileContext& cc() { return cc_; }
 
     bool BindType(const token_pos_t& pos, TypenameInfo* ti);
-    bool BindType(const token_pos_t& pos, typeinfo_t* ti);
-    bool BindType(const token_pos_t& pos, sp::Atom* atom, bool is_label, int* tag);
+    bool BindType(const token_pos_t& pos, typeinfo_t* ti, bool allow_pstruct = false);
+    bool BindType(const token_pos_t& pos, Atom* atom, bool is_label, Type** type);
 
     Stmt* void_return() const { return void_return_; }
     void set_void_return(Stmt* stmt) { void_return_ = stmt; }
@@ -72,24 +73,6 @@ class SemaContext
     bool returns_value() const { return returns_value_; }
     void set_returns_value() { returns_value_ = true; }
 
-    // Indicates that the current context only ever exits its control flow
-    // through a return statement. For example,
-    //
-    //     for (;;) {
-    //         if (a) return;
-    //         if (b) break;
-    //     }
-    //
-    // .. can exit through "break". If this line is omitted, "always_returns"
-    // will be true. If the loop had a conditional, this would imply an implicit
-    // break statement.
-    //
-    // This is different from Stmt::flow_type, which indicates whether the
-    // statement unconditionally ends in a certain keyword.
-    bool always_returns() const { return always_returns_; }
-    void set_always_returns() { always_returns_ = true; }
-    void set_always_returns(bool value) { always_returns_ = value; }
-
     bool& loop_has_break() { return loop_has_break_; }
     bool& loop_has_continue() { return loop_has_continue_; }
     bool& loop_has_return() { return loop_has_return_; }
@@ -97,9 +80,11 @@ class SemaContext
     bool warned_unreachable() const { return warned_unreachable_; }
     void set_warned_unreachable() { warned_unreachable_ = true; }
 
-    symbol* func() const { return func_; }
-    FunctionDecl* func_node() const { return func_node_; }
+    FunctionDecl* func() const { return func_; }
     Semantics* sema() const { return sema_; }
+    SemaContext* outer() const { return outer_; }
+
+    std::vector<VarDeclBase*>& shared_locals() { return shared_locals_; }
 
     SymbolScope* ScopeForAdd();
 
@@ -111,59 +96,78 @@ class SemaContext
     AutoCreateScope* scope_creator() const { return scope_creator_; }
     void set_scope_creator(AutoCreateScope* scope) { scope_creator_ = scope; }
 
+    void set_preprocessing() { preprocessing_ = true; }
+    bool preprocessing() const { return preprocessing_; }
+
     std::unordered_set<SymbolScope*>& static_scopes() { return static_scopes_; }
 
   private:
     CompileContext& cc_;
+    SemaContext* outer_ = nullptr;
     Semantics* sema_ = nullptr;
     SymbolScope* scope_ = nullptr;
     AutoCreateScope* scope_creator_ = nullptr;
-    symbol* func_ = nullptr;
-    FunctionDecl* func_node_ = nullptr;
+    FunctionDecl* func_ = nullptr;
     Stmt* void_return_ = nullptr;
     bool warned_mixed_returns_ = false;
     bool returns_value_ = false;
-    bool always_returns_ = false;
     bool loop_has_break_ = false;
     bool loop_has_continue_ = false;
     bool loop_has_return_ = false;
     bool warned_unreachable_ = false;
+    bool preprocessing_ = false;
     SemaContext* cc_prev_sc_ = nullptr;
     std::unordered_set<SymbolScope*> static_scopes_;
+    std::vector<VarDeclBase*> shared_locals_;
 };
 
 class Semantics final
 {
-    friend class ArraySizeResolver;
+    friend class ArrayTypeResolver;
+    friend class ArrayValidator;
+    friend class BinaryExprChecker;
     friend class ConstDecl;
     friend class EnumDecl;
-    friend class FixedArrayValidator;
     friend class FunctionDecl;
     friend class Parser;
 
   public:
-    Semantics(CompileContext& cc, ParseTree* tree);
+    explicit Semantics(CompileContext& cc);
 
-    bool Analyze();
+    bool Analyze(ParseTree* tree);
 
+    CompileContext& cc() { return cc_; }
+    bool CheckCoercion(const token_pos_t& pos, QualType formal, QualType actual,
+                       CvtContext why);
+    ir::Value* ParamNeedsSlice(ir::Value* param, ArrayType* to);
+    bool CheckCoercion(ir::Value* node, QualType formal, QualType actual,
+                       CvtContext why);
+    ir::Value* TryConversion(ir::Value* expr, QualType formal, CvtContext why);
     SymbolScope* current_scope() const;
     SemaContext* context() { return sc_; }
     void set_context(SemaContext* sc) { sc_ = sc; }
 
-  private:
-    enum StmtFlags {
-        STMT_DEFAULT = 0x0,
-        STMT_OWNS_HEAP = 0x1
-    };
+    int next_fun_expr_count() { return fun_expr_count_++; }
+    int next_shared_class_count() { return shared_class_count_++; }
 
-    bool CheckStmt(Stmt* stmt, StmtFlags = STMT_DEFAULT);
+  private:
+
+    void GenerateInitFunctions(ParseTree* tree);
+    FunctionDecl* GenerateInitFunction(const std::vector<VarDeclBase*>& vars, uint32_t suffix);
+
+    bool CheckStmt(Stmt* stmt);
     bool CheckStmtList(StmtList* list);
     bool CheckBlockStmt(BlockStmt* stmt);
     bool CheckChangeScopeNode(ChangeScopeNode* node);
     bool CheckMethodmapDecl(MethodmapDecl* info);
     bool CheckEnumStructDecl(EnumStructDecl* info);
+    bool CheckEnumStructVarDecl(VarDeclBase* decl);
+    ir::Value* ValidateEnumStructInitializer(EnumStructDecl* es, ArrayExpr* array, Type* expr_type);
+    ir::Value* CheckEnumStructField(LayoutFieldDecl* field, Expr* expr);
+    bool CheckClassDecl(ClassDecl* info);
     bool CheckFunctionDecl(FunctionDecl* info);
     bool CheckFunctionDeclImpl(FunctionDecl* info);
+    bool BindFunctionOnDemand(FunctionDecl* fun);
     void CheckFunctionReturnUsage(FunctionDecl* info);
     bool CheckPragmaUnusedStmt(PragmaUnusedStmt* stmt);
     bool CheckSwitchStmt(SwitchStmt* stmt);
@@ -171,81 +175,143 @@ class Semantics final
     bool CheckDoWhileStmt(DoWhileStmt* stmt);
     bool CheckBreakStmt(BreakStmt* stmt);
     bool CheckContinueStmt(ContinueStmt* stmt);
-    bool CheckExitStmt(ExitStmt* stmt);
     bool CheckDeleteStmt(DeleteStmt* stmt);
-    bool CheckAssertStmt(AssertStmt* stmt);
     bool CheckStaticAssertStmt(StaticAssertStmt* stmt);
     bool CheckReturnStmt(ReturnStmt* stmt);
-    bool CheckArrayReturnStmt(ReturnStmt* stmt);
+    bool CheckCompoundReturnStmt(ReturnStmt* stmt);
+    bool CheckNativeCompoundReturn(FunctionDecl* info);
+    void ReportInvalidNativeArgument(ParseNode* node, Type* type);
+    void ReportInvalidNativeArgument(ir::Value* arg, Type* type);
     bool CheckExprStmt(ExprStmt* stmt);
     bool CheckIfStmt(IfStmt* stmt);
     bool CheckConstDecl(ConstDecl* decl);
-    bool CheckVarDecl(VarDecl* decl);
+    bool CheckVarDecl(VarDeclBase* decl);
+    bool CheckTypedVarDecl(VarDeclBase* decl);
+    bool CheckInferredVarDecl(VarDeclBase* decl);
     bool CheckConstDecl(VarDecl* decl);
-    bool CheckPstructDecl(VarDecl* decl);
-    bool CheckPstructArg(VarDecl* decl, const pstruct_t* ps,
-                         const StructInitFieldExpr* field, std::vector<bool>* visited);
+    bool CheckPstructDecl(VarDeclBase* decl);
+    bool CheckPstructArg(VarDeclBase* decl, PstructDecl* ps, StructInitFieldExpr* field,
+                         std::vector<bool>* visited);
 
     // Expressions.
-    bool CheckExpr(Expr* expr);
-    bool CheckNewArrayExpr(NewArrayExpr* expr);
-    bool CheckArrayExpr(ArrayExpr* expr);
-    bool CheckStringExpr(StringExpr* expr);
-    bool CheckTaggedValueExpr(TaggedValueExpr* expr);
-    bool CheckNullExpr(NullExpr* expr);
-    bool CheckThisExpr(ThisExpr* expr);
-    bool CheckCommaExpr(CommaExpr* expr);
-    bool CheckIndexExpr(IndexExpr* expr);
-    bool CheckCallExpr(CallExpr* expr);
-    bool CheckSymbolExpr(SymbolExpr* expr, bool allow_types);
-    bool CheckSizeofExpr(SizeofExpr* expr);
-    bool CheckCastExpr(CastExpr* expr);
-    bool CheckIncDecExpr(IncDecExpr* expr);
-    bool CheckTernaryExpr(TernaryExpr* expr);
-    bool CheckChainedCompareExpr(ChainedCompareExpr* expr);
-    bool CheckLogicalExpr(LogicalExpr* expr);
-    bool CheckBinaryExpr(BinaryExpr* expr);
-    bool CheckUnaryExpr(UnaryExpr* expr);
-    bool CheckFieldAccessExpr(FieldAccessExpr* expr, bool from_call);
-    bool CheckStaticFieldAccessExpr(FieldAccessExpr* expr);
-    bool CheckEnumStructFieldAccessExpr(FieldAccessExpr* expr, Type* type, symbol* root,
-                                        bool from_call);
-
-    bool CheckAssignmentLHS(BinaryExpr* expr);
-    bool CheckAssignmentRHS(BinaryExpr* expr);
-    bool AddImplicitDynamicInitializer(VarDecl* decl);
-
-    struct ParamState {
-        std::vector<Expr*> argv;
+    enum ExprFlags {
+        EXPR_DEFAULT = 0,
+        EXPR_DISCARD_RESULT = (1 << 0),
+        EXPR_ALLOW_TYPE_SYMS = (1 << 1),
     };
 
-    bool CheckArrayDeclaration(VarDecl* decl);
-    bool CheckExprForArrayInitializer(Expr* expr);
-    bool CheckNewArrayExprForArrayInitializer(NewArrayExpr* expr);
-    bool CheckArgument(CallExpr* call, arginfo* arg, Expr* expr,
-                       ParamState* ps, unsigned int argpos);
-    bool CheckWrappedExpr(Expr* outer, Expr* inner);
-    symbol* BindNewTarget(Expr* target);
-    symbol* BindCallTarget(CallExpr* call, Expr* target);
+    ir::Value* CheckExpr(Expr* expr, uint32_t flags = EXPR_DEFAULT);
+    ir::Value* CheckNewArrayExpr(NewArrayExpr* expr);
+    ir::Value* CheckArrayExpr(ArrayExpr* expr, Type* target = nullptr);
+    ir::Value* CheckStringExpr(StringExpr* expr, QualType target = {});
+    ir::Value* CheckNullExpr(NullExpr* expr);
+    ir::Value* CheckThisExpr(ThisExpr* expr);
+    ir::Value* CheckCommaExpr(CommaExpr* expr, QualType target = {});
+    ir::Value* CheckIndexExpr(IndexExpr* expr);
+    ir::Value* CheckCallExpr(CallExpr* expr);
+    ir::Value* CheckSymbolExpr(SymbolExpr* expr, bool allow_types);
+    ir::Value* CheckSizeofExpr(SizeofExpr* expr);
+    ir::Value* CheckCastExpr(CastExpr* expr, QualType target = {});
+    ir::Value* CheckIncDecExpr(IncDecExpr* expr, uint32_t flags);
+    ir::Value* CheckTernaryExpr(TernaryExpr* expr, QualType target = {});
+    ir::Value* CheckChainedCompareExpr(ChainedCompareExpr* expr);
+    ir::Value* CheckLogicalExpr(LogicalExpr* expr);
+    ir::Value* CheckBinaryExpr(BinaryExpr* expr);
+    ir::Value* CheckUnaryExpr(UnaryExpr* expr);
+    ir::Value* CheckFieldAccessExpr(FieldAccessExpr* expr, bool from_call);
+    ir::Value* CheckStaticFieldAccessExpr(FieldAccessExpr* expr, ir::Value* base);
+    ir::Value* CheckEnumStructFieldAccessExpr(FieldAccessExpr* expr, ir::Value* base,
+                                               Type* type, EnumStructDecl* root, bool from_call);
+    ir::Value* CheckClassFieldAccessExpr(FieldAccessExpr* expr, ir::Value* base,
+                                          Type* type, ClassDecl* decl, bool from_call);
+    ir::Value* CheckFunctionExpr(FunctionExpr* expr);
 
-    void NeedsHeapAlloc(Expr* expr);
-    void AssignHeapOwnership(ParseNode* node);
+    ir::Value* CheckRvalueAccess(ir::Value* expr);
 
-    Expr* AnalyzeForTest(Expr* expr);
+    bool AddImplicitDynamicInitializer(VarDeclBase* decl);
+    ir::Value* BuildConversion(ir::Value* from, ConversionKind ck, Type* to);
+    ir::Value* BuildConversion(ir::Value* from, const Conversion& cv);
+    ir::Value* CheckRvalue(Expr* expr, QualType target = {}, uint32_t flags = 0);
+    ir::Value* BuildSimpleCast(ir::Value* from, BuiltinType type);
+    ir::Value* CoerceNull(ir::Value* expr, Type* formal);
+    std::optional<ConversionKind> FindConstantConversion(ir::Value* source, Type* from_type,
+                                                         Type* to, CvtContext why);
+    bool CheckCoercionImpl(ir::Value* node, const token_pos_t& pos, QualType formal,
+                           QualType actual, CvtContext why, ConversionKind ck);
+    void ReportConversionDiagnostic(const token_pos_t& pos, QualType formal, QualType actual);
+    void ReportConversionDiagnostic(ir::Value* node, QualType formal, QualType actual);
 
-    bool TestSymbol(symbol* sym, bool testconst);
+    struct ParamState {
+        std::vector<ir::Value*> argv;
+    };
+
+    bool CheckArrayDeclaration(VarDeclBase* decl);
+    ir::Value* CheckNewArrayExprForArrayInitializer(NewArrayExpr* expr);
+    ir::Value* CheckArgument(CallExpr* call, FunctionType* ft, QualType formal, Expr* param,
+                             ParamState* ps, unsigned int argpos);
+    ir::Value* ProcessArgument(CallExpr* call, FunctionType* ft, QualType formal,
+                               ir::Value* arg, ParamState* ps, unsigned int argpos);
+    using CallCtor = std::pair<FunctionDecl*, Type*>;
+    std::optional<CallCtor> BindNewTarget(Expr* target);
+
+    struct CallBinding
+    {
+        CallTarget target;
+        ir::Value* this_arg = nullptr;
+    };
+
+    CallBinding BindCallTarget(CallExpr* call, Expr* target);
+
+    ir::Value* AnalyzeForTest(Expr* expr);
+    ir::Constant* AnalyzeForConst(ir::Value* node);
+
+    // Helper for CheckExpr + AnalyzeForConst.
+    ir::Value* CheckExprForConst(Expr* expr);
+
+    void DeduceLiveness();
+    void DeduceMaybeUsed();
+    bool TestSymbol(Decl* sym, bool testconst);
     bool TestSymbols(SymbolScope* scope, bool testconst);
 
     void CheckVoidDecl(const typeinfo_t* type, int variable);
     void CheckVoidDecl(const declinfo_t* decl, int variable);
 
+    bool CheckScalarType(ir::Value* node);
+
+    bool IsIncluded(Decl* expr);
+    bool IsIncludedStock(VarDeclBase* expr);
+
+    struct BinaryExprState {
+        BinaryExpr* expr;
+        ir::Value* left = nullptr;
+        ir::Value* right = nullptr;
+        bool rhs_resolved = false;
+
+        BinaryExprState(BinaryExpr* expr)
+          : expr(expr)
+        {}
+    };
+    ir::Value* CheckBinaryExprImpl(BinaryExprState& state);
+    bool CheckAssignmentLHS(BinaryExprState& state);
+
+    struct BinaryOperator {
+        Conversion left;
+        Conversion right;
+    };
+    std::optional<BinaryOperator> FindBinaryOperator(int token, Type* left_type, Type* right_type);
+    std::optional<BinaryOperator> FindEqualityOperator(Type* left_type, Type* right_type);
+
   private:
     CompileContext& cc_;
-    TypeDictionary* types_ = nullptr;
-    ParseTree* tree_;
+    TypeManager* types_ = nullptr;
+    std::vector<VarDeclBase*> globals_to_init_;
     tr::unordered_set<SymbolScope*> static_scopes_;
+    tr::vector<FunctionDecl*> maybe_used_;
+    tr::vector<FunctionDecl*> closures_;
     SemaContext* sc_ = nullptr;
-    bool pending_heap_allocation_ = false;
+    Atom* size_atom_ = nullptr;
+    int fun_expr_count_ = 0;
+    int shared_class_count_ = 0;
 };
 
 class AutoEnterScope final
@@ -283,23 +349,14 @@ class AutoCreateScope final
     std::vector<SymbolScope*> pending_;
 };
 
-class AutoCollectSemaFlow final
-{
-  public:
-    AutoCollectSemaFlow(SemaContext& sc, ke::Maybe<bool>* out);
-    ~AutoCollectSemaFlow();
-
-  private:
-    SemaContext& sc_;
-    ke::Maybe<bool>* out_;
-    bool old_value_;
-};
-
-void ReportFunctionReturnError(symbol* sym);
+void ReportFunctionReturnError(FunctionDecl* decl);
 bool TestSymbols(SymbolScope* root, int testconst);
 void check_void_decl(const typeinfo_t* type, int variable);
 void check_void_decl(const declinfo_t* decl, int variable);
-int check_operatortag(int opertok, int resulttag, const char* opername);
-int argcompare(arginfo* a1, arginfo* a2);
-void fill_arg_defvalue(CompileContext& cc, VarDecl* decl, arginfo* arg);
-bool IsLegacyEnumTag(SymbolScope* scope, int tag);
+int argcompare(ArgDecl* a1, ArgDecl* a2);
+bool IsLegacyEnumType(SymbolScope* scope, Type* type);
+bool IsValidIndexType(Type* type);
+bool HasTagOnInheritanceChain(Type* type, Type* other);
+
+} // namespace cc
+} // namespace sp

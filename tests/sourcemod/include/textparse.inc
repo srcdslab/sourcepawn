@@ -147,6 +147,14 @@ methodmap SMCParser < Handle
 	// @return              An SMCParseError result.
 	public native SMCError ParseFile(const char[] file, int &line = 0, int &col = 0);
 
+	// Parses raw UTF-8 text as an SMC file.
+	//
+	// @param string        A string containing an SMC file.
+	// @param line          An optional variable to store the last line number read.
+	// @param col           An optional variable to store the last column number read.
+	// @return              An SMCParseError result.
+	public native SMCError ParseString(const char[] string, int &line = 0, int &col = 0);
+
 	// Sets the callback for receiving SMC_ParseStart events.
 	property SMC_ParseStart OnStart {
 		public native set(SMC_ParseStart func);
@@ -183,7 +191,7 @@ methodmap SMCParser < Handle
 	// @param buffer        A string buffer for the error (contents undefined on failure).
 	// @param buf_max       The maximum size of the buffer.
 	// @return              The number of characters written to buffer.
-	public native void GetErrorString(SMCError error, char[] buffer, int buf_max);
+	public native bool GetErrorString(SMCError error, char[] buffer, int buf_max);
 };
 
 /**

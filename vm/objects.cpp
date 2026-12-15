@@ -1,0 +1,79 @@
+// vim: set sts=4 ts=8 sw=4 tw=99 et:
+//
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Copyright (c) 2006-2026 AlliedModders LLC
+//
+#include "objects.h"
+
+#include <mimalloc.h>
+#include "environment.h"
+#include "heap.h"
+#include "vm/v2/method-info.h"
+
+namespace sp {
+
+void HeapItem::Destroy(HeapItem* item) {
+    assert(item->rc == 0);
+
+    if (auto finalizer = item->td->finalizer())
+        finalizer(item);
+    mi_free(item);
+}
+
+void SpArray::NestedFinalizer(HeapItem* obj) {
+    auto env = Environment::get();
+    auto& vm = env->virt_mem();
+
+    auto array = reinterpret_cast<SpArray*>(obj);
+    if (!array->data)
+        return;
+
+    auto data = vm.ToPhysAddr<cell_t*>(array->data);
+    for (uint32_t i = 0; i < array->length; i++) {
+        if (!data[i])
+            continue;
+        auto child = vm.ToPhysAddr<HeapItem*>(data[i]);
+        child->Release();
+    }
+}
+
+void SpSlice::NestedFinalizer(HeapItem* obj) {
+    auto slice = reinterpret_cast<SpSlice*>(obj);
+    if (!slice->owner)
+        return;
+
+    auto env = Environment::get();
+    auto& vm = env->virt_mem();
+
+    auto base = vm.ToPhysAddr<HeapItem*>(slice->owner);
+    base->Release();
+}
+
+void SpObject::NestedFinalizer(HeapItem* obj) {
+    auto env = Environment::get();
+    auto& vm = env->virt_mem();
+
+    auto td = obj->td;
+    auto offsets = td->heap_item_offsets();
+
+    uint8_t* payload = reinterpret_cast<uint8_t*>(obj);
+    for (size_t i = 0; i < offsets.size(); i++) {
+        cell_t* field_ptr = reinterpret_cast<cell_t*>(payload + offsets[i]);
+        cell_t value = *field_ptr;
+        if (!value)
+            continue;
+        auto child = vm.ToPhysAddr<HeapItem*>(value);
+        child->Release();
+    }
+}
+
+void SpFunction::NestedFinalizer(HeapItem* obj) {
+    auto fn = reinterpret_cast<SpFunction*>(obj);
+    if (!fn->method)
+        return;
+
+    fn->method->FinalizeClosure(fn);
+}
+
+} // namespace sp

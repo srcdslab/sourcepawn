@@ -1,17 +1,10 @@
-// vim: set sts=2 ts=8 sw=2 tw=99 et:
-// 
-// Copyright (C) 2006-2015 AlliedModders LLC
-// 
-// This file is part of SourcePawn. SourcePawn is free software: you can
-// redistribute it and/or modify it under the terms of the GNU General Public
-// License as published by the Free Software Foundation, either version 3 of
-// the License, or (at your option) any later version.
+// vim: set sts=4 ts=8 sw=4 tw=99 et:
 //
-// You should have received a copy of the GNU General Public License along with
-// SourcePawn. If not, see http://www.gnu.org/licenses/.
+// SPDX-License-Identifier: BSD-3-Clause
 //
-#ifndef _INCLUDE_SOURCEPAWN_JIT2_FUNCTION_H_
-#define _INCLUDE_SOURCEPAWN_JIT2_FUNCTION_H_
+// Copyright (c) 2006-2026 AlliedModders LLC
+//
+#pragma once
 
 #include <memory>
 
@@ -19,6 +12,7 @@
 #include <amtl/am-refcounting.h>
 #include <sp_vm_types.h>
 #include "code-allocator.h"
+#include "linking.h"
 
 namespace sp {
 
@@ -26,58 +20,56 @@ using namespace ke;
 
 class PluginRuntime;
 
-struct LoopEdge
-{
-  // Offset to the patchable jump instruction, such that (base + offset - 4)
-  // yields a patchable location.
-  uint32_t offset;
-  // The displacement to either the timeout routine or the original
-  // displacement, depending on the timeout state.
-  int32_t disp32;
+struct LoopEdge {
+    // Offset to the patchable jump instruction, such that (base + offset - 4)
+    // yields a patchable location.
+    uint32_t offset;
+    // The displacement to either the timeout routine or the original
+    // displacement, depending on the timeout state.
+    int32_t disp32;
 };
 
 struct CipMapEntry {
-  // Offset from the first cip of the function.
-  uint32_t cipoffs;
-  // Offset from the first pc of the function.
-  uint32_t pcoffs;
+    // Offset from the first cip of the function.
+    uint32_t cipoffs;
+    // Offset from the first pc of the function.
+    uint32_t pcoffs;
 };
 
 static const ucell_t kInvalidCip = 0xffffffff;
 
 class CompiledFunction
 {
- public:
-  CompiledFunction(const CodeChunk& code,
-                   cell_t pcode_offs,
-                   FixedArray<LoopEdge>* edges,
-                   FixedArray<CipMapEntry>* cip_map);
-  ~CompiledFunction();
+  public:
+    CompiledFunction(const LinkedCode& code, FixedArray<LoopEdge>* edges,
+                     FixedArray<CipMapEntry>* cip_map);
+    ~CompiledFunction();
 
- public:
-  void* GetEntryAddress() const {
-    return code_.address();
-  }
-  cell_t GetCodeOffset() const {
-    return code_offset_;
-  }
-  uint32_t NumLoopEdges() const {
-    return edges_->size();
-  }
-  LoopEdge& GetLoopEdge(size_t i) {
-    return edges_->at(i);
-  }
+  public:
+    void* GetEntryAddress() const {
+        return code_.entry;
+    }
+    size_t GetCodeSize() const {
+        return code_.code_size();
+    }
+    uint32_t NumLoopEdges() const {
+        return edges_->size();
+    }
+    LoopEdge& GetLoopEdge(size_t i) {
+        return edges_->at(i);
+    }
 
-  ucell_t FindCipByPc(void* pc);
+    ucell_t FindCipByPc(void* pc);
 
- private:
-  CodeChunk code_;
-  cell_t code_offset_;
-  std::unique_ptr<FixedArray<LoopEdge>> edges_;
-  std::unique_ptr<FixedArray<CipMapEntry>> cip_map_;
-  bool cip_map_sorted_;
+    static size_t offsetOfEntry() {
+        return offsetof(CompiledFunction, code_) + offsetof(LinkedCode, entry);
+    }
+
+  private:
+    LinkedCode code_;
+    std::unique_ptr<FixedArray<LoopEdge>> edges_;
+    std::unique_ptr<FixedArray<CipMapEntry>> cip_map_;
+    bool cip_map_sorted_;
 };
 
-}
-
-#endif //_INCLUDE_SOURCEPAWN_JIT2_FUNCTION_H_
+} // namespace sp

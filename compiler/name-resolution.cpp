@@ -1,24 +1,9 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
 //
-//  Copyright (c) ITB CompuPhase, 1997-2005
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
-//
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
-//
-//  Version: $Id$
+// Copyright (c) 2024-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2005
 
 #include <unordered_set>
 
@@ -26,14 +11,16 @@
 
 #include "array-helpers.h"
 #include "errors.h"
-#include "expressions.h"
 #include "parse-node.h"
+#include "ir-node.h"
 #include "parser.h"
 #include "sc.h"
-#include "sctracker.h"
-#include "scvars.h"
+#include "scopes.h"
 #include "semantics.h"
 #include "symbols.h"
+
+namespace sp {
+namespace cc {
 
 AutoEnterScope::AutoEnterScope(SemaContext& sc, SymbolScope* scope)
   : sc_(sc),
@@ -54,67 +41,68 @@ AutoEnterScope::~AutoEnterScope()
     sc_.set_scope(prev_);
 }
 
-bool
-SemaContext::BindType(const token_pos_t& pos, TypenameInfo* ti)
-{
-    if (ti->has_tag())
+bool SemaContext::BindType(const token_pos_t& pos, TypenameInfo* ti) {
+    if (ti->has_type())
         return true;
 
-    if (!BindType(pos, ti->type_atom, ti->is_label(), &ti->resolved_tag))
+    Type* type;
+    if (!BindType(pos, ti->type_atom(), ti->is_label(), &type))
         return false;
+
+    *ti = TypenameInfo(type);
     return true;
 }
 
-bool
-SemaContext::BindType(const token_pos_t& pos, typeinfo_t* ti)
-{
-    if (ti->has_tag())
+bool SemaContext::BindType(const token_pos_t& pos, typeinfo_t* ti, bool allow_pstruct) {
+    if (ti->resolved) {
+        assert(ti->type);
         return true;
+    }
 
-    int tag;
-    if (!BindType(pos, ti->type_atom, ti->is_label, &tag))
+    // Inner typename might already be bound. If not, bind it now.
+    if (!ti->type) {
+        if (!BindType(pos, ti->type_atom, ti->is_label, &ti->type))
+            return false;
+    }
+
+    if (ti->type->isPstruct() && !allow_pstruct) {
+        report(pos, 495) << ti->type;
         return false;
+    }
 
-    auto type = gTypes.find(tag);
-    if (auto enum_type = type->asEnumStruct()) {
-        if (ti->ident == iREFERENCE) {
+    if (ti->type->asEnumStruct()) {
+        if (ti->reference) {
             report(pos, 136);
             return false;
         }
-
-        ti->set_tag(0);
-        ti->declared_tag = tag;
-        ti->dim.emplace_back(enum_type->addr());
-
-        if (ti->ident != iARRAY && ti->ident != iREFARRAY) {
-            ti->ident = iARRAY;
-            ti->has_postdims = true;
+    } else if (ti->reference) {
+        if (ti->type->isHeapItem() || ti->type->isLegacyFunction()) {
+            report(pos, 494) << ti->type;
+            return false;
         }
-    } else {
-        ti->set_tag(tag);
+        ti->type = cc_.types()->defineReference(ti->type);
     }
+
+    ti->resolved = true;
     return true;
 }
 
-bool
-SemaContext::BindType(const token_pos_t& pos, sp::Atom* atom, bool is_label, int* tag)
-{
-    auto types = &gTypes;
-    if (is_label) {
-        *tag = types->defineTag(atom->chars())->tagid();
-        return true;
-    }
-
-    Type* type = types->find(atom);
+bool SemaContext::BindType(const token_pos_t& pos, Atom* atom, bool is_label, Type** out_type) {
+    Type* type = ResolveType(*this, atom);
     if (!type) {
         report(pos, 139) << atom;
         return false;
     }
 
-    if (type->tagid() != types->tag_any() && type->isDeclaredButNotDefined())
-        report(pos, 139) << atom;
+    if (type->isTypedef()) {
+        if (!type->inner()) {
+            report(pos, 139) << atom;
+            return false;
+        }
+        type = type->inner();
+    }
 
-    *tag = type->tagid();
+    *out_type = type;
     return true;
 }
 
@@ -122,8 +110,44 @@ bool
 ParseTree::ResolveNames(SemaContext& sc)
 {
     bool ok = true;
+    ok &= stmts_->EnterTypes(sc);
     ok &= stmts_->EnterNames(sc);
     ok &= stmts_->Bind(sc);
+    return ok;
+}
+
+static bool DoEnterTypes(Stmt* stmt, SemaContext& sc) {
+    switch (stmt->kind()) {
+        case StmtKind::ChangeScopeNode:
+            sc.set_scope(stmt->to<ChangeScopeNode>()->scope());
+            return true;
+        case StmtKind::EnumDecl:
+            return stmt->to<EnumDecl>()->EnterTypes(sc);
+        case StmtKind::PstructDecl:
+            return stmt->to<PstructDecl>()->EnterTypes(sc);
+        case StmtKind::TypedefDecl:
+            return stmt->to<TypedefDecl>()->EnterTypes(sc);
+        case StmtKind::TypesetDecl:
+            return stmt->to<TypesetDecl>()->EnterTypes(sc);
+        case StmtKind::EnumStructDecl:
+            return stmt->to<EnumStructDecl>()->EnterTypes(sc);
+        case StmtKind::ClassDecl:
+            return stmt->to<ClassDecl>()->EnterTypes(sc);
+        case StmtKind::MethodmapDecl:
+            return stmt->to<MethodmapDecl>()->EnterTypes(sc);
+        case StmtKind::StmtList:
+            return stmt->to<StmtList>()->EnterTypes(sc);
+        case StmtKind::FunctionDecl:
+            return true;
+        default:
+            return true;
+    }
+}
+
+bool StmtList::EnterTypes(SemaContext& sc) {
+    bool ok = true;
+    for (const auto& stmt : stmts_)
+        ok &= DoEnterTypes(stmt, sc);
     return ok;
 }
 
@@ -159,90 +183,92 @@ BlockStmt::Bind(SemaContext& sc)
     return StmtList::Bind(sc);
 }
 
-bool
-EnumDecl::EnterNames(SemaContext& sc)
-{
+bool EnumDecl::EnterTypes(SemaContext& sc) {
+    auto types = sc.cc().types();
+    if (label_) {
+        type_ = ResolveType(sc, label_);
+        if (!type_) {
+            type_ = types->defineEnumTag(label_->chars(), this);
+            AddScopedType(sc, type_);
+        }
+    }
+    if (name_) {
+        type_ = ResolveType(sc, name_);
+        if (!type_) {
+            type_ = types->defineEnumTag(name_->chars(), this);
+            AddScopedType(sc, type_);
+        }
+    }
+    if (!type_)
+        type_ = types->type_int();
+    return true;
+}
+
+bool EnumDecl::EnterNames(SemaContext& sc) {
     AutoErrorPos error_pos(pos_);
 
-    int tag = 0;
     if (label_) {
-        auto type = gTypes.find(label_);
-        if (type && type->tagid() == 0) {
+        Type* label_type = ResolveType(sc, label_);
+        if (label_type->isInt()) {
             // No implicit-int allowed.
-            error(pos_, 169);
+            report(pos_, 169);
             label_ = nullptr;
-        } else {
-            tag = gTypes.defineEnumTag(label_->chars())->tagid();
+        } else if (label_type->kind() != TypeKind::Methodmap && label_type->kind() != TypeKind::Enum) {
+            report(pos_, 432) << label_;
         }
     }
 
     if (name_) {
         if (label_)
             error(pos_, 168);
-        tag = gTypes.defineEnumTag(name_->chars())->tagid();
+
+        if (type_->kind() != TypeKind::Methodmap && type_->kind() != TypeKind::Enum)
+            report(pos_, 432) << name_;
     } else {
         // The name is automatically the label.
         name_ = label_;
     }
 
-    if (tag) {
-        auto spec = deduce_layout_spec_by_tag(sc, tag);
-        if (!can_redef_layout_spec(spec, Layout_Enum))
-            report(pos_, 110) << name_ << layout_spec_name(spec);
-    }
-
-    symbol* enumsym = nullptr;
-    EnumData* enumroot = nullptr;
     if (name_) {
+        bool is_methodmap = false;
         if (vclass_ == sGLOBAL) {
-            if ((enumsym = FindSymbol(sc, name_)) != nullptr) {
-                // If we were previously defined as a methodmap, don't overwrite the
-                // symbol. Otherwise, flow into DefineConstant where we will error.
-                if (enumsym->ident != iMETHODMAP)
-                    enumsym = nullptr;
+            if (auto* type = sc.scope()->FindType(name_)) {
+                if (type->isMethodmap()) {
+                    set_mm(type->asMethodmap());
+                    is_methodmap = true;
+                }
             }
         }
 
-        if (!enumsym) {
-            // create the root symbol, so the fields can have it as their "parent"
-            enumsym = DefineConstant(sc, name_, pos_, 0, vclass_, tag);
-            if (enumsym)
-                enumsym->enumroot = true;
-            // start a new list for the element names
-            enumroot = new EnumData();
+        if (!is_methodmap) {
+            if (CheckNameRedefinition(sc, name_, pos_, vclass_))
+                DefineSymbol(sc, this, vclass_);
         }
     }
 
-    // If this enum is for a methodmap, forget the symbol so code below doesn't
-    // build an enum struct.
-    if (enumsym && enumsym->ident == iMETHODMAP)
-        enumsym = NULL;
-
-    std::vector<symbol*> children;
-
     cell value = 0;
     for (const auto& field : fields_ ) {
-        AutoErrorPos error_pos(field.pos);
+        AutoErrorPos error_pos(field->pos());
 
-        if (field.value && field.value->Bind(sc) && sc.sema()->CheckExpr(field.value)) {
-            int field_tag;
-            if (field.value->EvalConst(&value, &field_tag))
-                matchtag(tag, field_tag, MATCHTAG_COERCE | MATCHTAG_ENUM_ASSN);
-            else
-                error(field.pos, 80);
+        if (field->value() && field->value()->Bind(sc)) {
+            if (ir::Value* node = sc.sema()->CheckExprForConst(field->value())) {
+                QualType val = node->qual_type();
+                if (val->isWideType()) {
+                    report(field->pos(), 459) << *val;
+                    return false;
+                }
+                if (!val->isInt())
+                    sc.sema()->CheckCoercion(field->pos(), type_, val, CvtContext::Assignment);
+                value = node->to<ir::Constant>()->get_cell();
+            }
         }
 
-        symbol* sym = DefineConstant(sc, field.name, field.pos, value, vclass_, tag);
-        if (!sym)
+        field->set_type(type_);
+        field->set_const_val(value);
+
+        if (!CheckNameRedefinition(sc, field->name(), field->pos(), vclass_))
             continue;
-
-        // set the item tag and the item size, for use in indexing arrays
-        sym->set_parent(enumsym);
-        // add the constant to a separate list as well
-        if (enumroot) {
-            sym->enumfield = true;
-            children.emplace_back(sym);
-        }
+        DefineSymbol(sc, field, vclass_);
 
         if (multiplier_ == 1)
             value += increment_;
@@ -251,150 +277,176 @@ EnumDecl::EnterNames(SemaContext& sc)
     }
 
     // set the enum name to the "next" value (typically the last value plus one)
-    if (enumsym) {
-        assert(enumsym->enumroot);
-        enumsym->setAddr(value);
-        // assign the constant list
-        assert(enumroot);
-        enumsym->set_data(enumroot);
-    }
-
-    if (enumroot)
-        new (&enumroot->children) PoolArray<symbol*>(children);
+    array_size_ = value;
     return true;
 }
 
 bool
 EnumDecl::Bind(SemaContext& sc)
 {
-    if (vclass_ == sLOCAL)
+    if (vclass_ == sLOCAL) {
+        if (!EnterTypes(sc))
+            return false;
         return EnterNames(sc);
+    }
     return true;
 }
 
-bool
-PstructDecl::EnterNames(SemaContext& sc)
-{
-    auto spec = deduce_layout_spec_by_name(sc, name_);
-    if (!can_redef_layout_spec(spec, Layout_PawnStruct)) {
-        report(pos_, 110) << name_ << layout_spec_name(spec);
+bool PstructDecl::EnterTypes(SemaContext& sc) {
+    assert(sc.scope()->IsGlobalOrFileStatic());
+    if (sc.cc().types()->findBuiltin(name_)) {
+        report(pos_, 432) << name_;
         return false;
     }
     if (!isupper(*name_->chars())) {
-        error(pos_, 109, "struct");
+        report(pos_, 109) << "struct";
         return false;
     }
-
-    ps_ = pstructs_add(name_);
-    gTypes.definePStruct(ps_->name->chars(), ps_);
-
-    std::vector<structarg_t*> args;
-    for (auto& field : fields_) {
-        if (pstructs_getarg(ps_, field.name)) {
-            report(field.pos, 103) << field.name << layout_spec_name(Layout_PawnStruct);
-            return false;
-        }
-
-        auto arg = new structarg_t;
-        arg->type = field.type;
-        arg->name = field.name;
-        if (arg->type.ident == iARRAY)
-            arg->type.ident = iREFARRAY;
-        arg->offs = args.size() * sizeof(cell_t);
-        arg->index = (int)args.size();
-        args.emplace_back(arg);
-
-        if (field.type.numdim() > 1 || (field.type.numdim() == 1 && field.type.dim[0] != 0)) {
-            error(field.pos, 69);
-            return false;
-        }
-
-        field.field = arg;
-    }
-
-    new (&ps_->args) PoolArray<structarg_t*>(args);
+    type_ = sc.cc().types()->definePstruct(this);
+    sc.cc().globals()->AddType(name_, type_);
     return true;
 }
 
-bool
-PstructDecl::Bind(SemaContext& sc)
-{
-    bool ok = true;
-    for (const auto& field : fields_) {
-        ok &= field.field && sc.BindType(field.pos, &field.field->type);
+static inline bool IsValidPstructFieldType(QualType type) {
+    if (type->isBool() || type->isInt())
+        return true;
+    if (auto array = type->as<ArrayType>()) {
+        if (array->inner()->isChar() && array->size() == 0)
+            return true;
     }
+    return false;
+}
+
+bool PstructDecl::EnterNames(SemaContext& sc) {
+    if (!type_)
+        return false;  // EnterTypes failed; error already reported
+
+    size_t position = 0;
+    for (auto& field : fields_) {
+        if (FindField(field->name()) != field) {
+            report(field, 103) << field->name() << "struct";
+            return false;
+        }
+
+        if (!sc.BindType(field->pos(), &field->mutable_type_info()))
+            return false;
+
+        if (field->type_info().type->isEnumStruct()) {
+            report(field, 446);
+            return false;
+        }
+        if (!field->type_info().dim_exprs.empty())
+            ResolveArrayType(sc.sema(), field->pos(), &field->mutable_type_info(), sGLOBAL);
+
+        if (!IsValidPstructFieldType(field->type())) {
+            report(field, 435) << field->type();
+            return false;
+        }
+
+        field->set_offset(position);
+
+        position++;
+    }
+    return true;
+}
+
+bool PstructDecl::Bind(SemaContext& sc) {
+    bool ok = true;
+    for (const auto& field : fields_)
+        ok &= sc.BindType(field->pos(), &field->mutable_type_info());
     return ok;
 }
 
-bool
-TypedefDecl::EnterNames(SemaContext& sc)
-{
-    if (Type* prev_type = gTypes.find(name_)) {
-        report(pos_, 110) << name_ << prev_type->kindName();
+bool TypedefDecl::EnterTypes(SemaContext& sc) {
+    if (!CheckTypeNameRedefinition(sc, name_, pos_))
         return false;
+    placeholder_ = sc.cc().types()->declareTypedef(name_);
+    AddScopedType(sc, placeholder_);
+    return true;
+}
+
+bool TypedefDecl::EnterNames(SemaContext& sc) {
+    if (type_) {
+        auto ft = type_->Bind(sc);
+        if (!ft)
+            return false;
+        placeholder_->setTypedef(ft);
+    } else {
+        if (!sc.BindType(pos(), ti_))
+            return false;
+        if (ti_->dim_exprs.size() && !ResolveArrayType(sc.sema(), pos(), ti_, sGLOBAL))
+            return false;
+        if (ti_->type->isArray()) {
+            report(this, 465) << ti_->type;
+            return false;
+        }
+        placeholder_->setTypedef(ti_->type);
     }
-
-    fe_ = funcenums_add(name_);
     return true;
 }
 
-bool
-TypedefDecl::Bind(SemaContext& sc)
-{
-    auto ft = type_->Bind(sc);
-    if (!ft)
-        return false;
-
-    new (&fe_->entries) PoolArray<functag_t*>({ft});
+bool TypedefDecl::Bind(SemaContext& sc) {
     return true;
 }
 
-bool
-UsingDecl::EnterNames(SemaContext& sc)
-{
-    declare_handle_intrinsics();
-    return true;
+// Disallow "const" on object types. Transitive const is kind of silly and this
+// eliminates any potential confusion around it in the SP2 object model.
+static void CheckConstOnObjectType(const token_pos_t& pos, const typeinfo_t& type) {
+    if (!type.is_const || !type.type)
+        return;
+
+    // Unresovled arrays are validated later.
+    if (!type.dim_exprs.empty())
+        return;
+
+    Type* t = type.type;
+    if (t->isReference())
+        t = t->inner();
+
+    if (t->isClass())
+        report(pos, 491) << t;
 }
 
-functag_t*
-TypedefInfo::Bind(SemaContext& sc)
-{
+FunctionType* TypedefInfo::Bind(SemaContext& sc) {
     if (!sc.BindType(pos, &ret_type))
         return nullptr;
 
-    auto ft = new functag_t();
-    ft->ret_tag = ret_type.tag();
-
-    std::vector<funcarg_t> ft_args;
+    bool variadic = false;
+    std::vector<QualType> ft_args;
     for (auto& arg : args) {
         if (!sc.BindType(pos, &arg->type))
             return nullptr;
 
-        if (arg->type.ident == iARRAY)
-            ResolveArraySize(sc.sema(), pos, &arg->type, sARGUMENT);
+        if (!arg->type.dim_exprs.empty())
+            ResolveArrayType(sc.sema(), pos, &arg->type, sARGUMENT);
 
-        funcarg_t fa = {};
-        fa.type = arg->type;
-        if (fa.type.ident == iARRAY)
-            fa.type.ident = iREFARRAY;
-        if (fa.type.ident != iREFARRAY && fa.type.ident != iARRAY)
-            assert(fa.type.dim.empty());
-        ft_args.emplace_back(fa);
+        CheckConstOnObjectType(pos, arg->type);
+
+        if (arg->type.is_varargs)
+            variadic = true;
+        else
+            ft_args.emplace_back(arg->type.qualified());
     }
-    new (&ft->args) PoolArray<funcarg_t>(ft_args);
 
-    return ft;
+    return sc.cc().types()->defineFunction(QualType(ret_type.type()), ft_args, variadic, conv);
 }
 
-bool
-TypesetDecl::EnterNames(SemaContext& sc)
-{
-    if (Type* prev_type = gTypes.find(name_)) {
-        report(pos_, 110) << name_ << prev_type->kindName();
+bool TypesetDecl::EnterTypes(SemaContext& sc) {
+    assert(sc.scope()->IsGlobalOrFileStatic());
+    if (ResolveType(sc, name_)) {
+        report(pos_, 432) << name_;
         return false;
     }
 
-    fe_ = funcenums_add(name_);
+    fe_ = new funcenum_t;
+    fe_->name = name_;
+    fe_->anonymous = false;
+    fe_->type = sc.cc().types()->defineFunction(name_, fe_);
+    AddScopedType(sc, fe_->type);
+    return true;
+}
+
+bool TypesetDecl::EnterNames(SemaContext& sc) {
     return true;
 }
 
@@ -403,7 +455,7 @@ TypesetDecl::Bind(SemaContext& sc)
 {
     bool ok = true;
 
-    std::vector<functag_t*> tags;
+    std::vector<FunctionType*> tags;
     for (const auto& type : types_) {
         auto ft = type->Bind(sc);
         if (!ft) {
@@ -413,116 +465,99 @@ TypesetDecl::Bind(SemaContext& sc)
         tags.emplace_back(ft);
     }
 
-    new (&fe_->entries) PoolArray<functag_t*>(tags);
+    new (&fe_->entries) PoolArray<FunctionType*>(tags);
     return ok;
 }
 
-bool
-ConstDecl::EnterNames(SemaContext& sc)
-{
-    sym_ = DefineConstant(sc, name_, pos_, 0, vclass_, 0);
-    return !!sym_;
+bool ConstDecl::EnterNames(SemaContext& sc) {
+    if (!CheckNameRedefinition(sc, name(), pos(), vclass()))
+        return false;
+    DefineSymbol(sc, this, vclass());
+
+    // Bind early to make the constant value available during name-binding.
+    if (!sc.func() && !Bind(sc))
+        return false;
+    return true;
 }
 
 bool
 ConstDecl::Bind(SemaContext& sc)
 {
-    if (sc.func() && !EnterNames(sc))
-        return false;
+    if (already_bound_)
+        return true;
 
-    if (!sym_)
+    if (sc.func() && !EnterNames(sc))
         return false;
 
     if (!sc.BindType(pos_, &type_))
         return false;
 
-    if (!expr_->Bind(sc))
-        return false;
-    if (!sc.sema()->CheckExpr(expr_))
-        return false;
-
-    int tag;
-    cell value;
-    if (!expr_->EvalConst(&value, &tag)) {
-        report(expr_, 8);
+    if (type_.type->isWideType()) {
+        report(this, 459) << type_.type;
         return false;
     }
 
-    AutoErrorPos aep(pos_);
-    matchtag(type_.tag(), tag, 0);
+    if (!expr_->Bind(sc))
+        return false;
 
-    sym_->setAddr(value);
-    sym_->tag = type_.tag();
+    ir::Value* node = sc.sema()->CheckExprForConst(expr_);
+    if (!node)
+        return false;
+
+    sc.sema()->CheckCoercion(node, type_.type, node->qual_type(), CvtContext::Assignment);
+
+    value_ = node->to<ir::Constant>()->value();
+
+    already_bound_ = true;
     return true;
 }
 
-bool
-VarDecl::Bind(SemaContext& sc)
-{
-    if (!sc.BindType(pos(), &type_))
-        return false;
+bool VarDeclBase::Bind(SemaContext& sc) {
+    if (already_bound_)
+        return true;
 
     // |int x = x| should bind to outer x, not inner.
-    if (init_)
+    if (init_ && !as<ArgDecl>())
         init_rhs()->Bind(sc);
 
-    if (type_.ident == iARRAY)
-        ResolveArraySize(sc.sema(), this);
-
-    auto types = &gTypes;
-    if (type_.tag() == types->tag_void())
-        error(pos_, 144);
-
-    if (vclass_ == sGLOBAL) {
-        if (type_.ident == iREFARRAY) {
-            // Dynamic array in global scope.
-            assert(type_.is_new);
-            error(pos_, 162);
-        }
+    if (!type_.is_auto) {
+        if (!sc.BindType(pos(), &type_, CanUsePstruct()))
+            return false;
     }
+
+    if (!type_.dim_exprs.empty()) {
+        if (!ResolveArrayType(sc.sema(), this))
+            return false;
+    }
+
+    if (!type_.is_auto && type()->isVoid())
+        error(pos_, 144);
 
     bool def_ok = CheckNameRedefinition(sc, name_, pos_, vclass_);
 
-    // REFARRAY is invalid in both file and local static contexts.
-    if ((vclass_ == sSTATIC || vclass_ == sGLOBAL) && type_.ident == iREFARRAY)
-        error(pos_, 165);
-
-    if (gTypes.find(type_.tag())->kind() == TypeKind::Struct) {
-        sym_ = new symbol(name_, 0, iVARIABLE, sGLOBAL, type_.tag());
-        sym_->is_struct = true;
-        sym_->stock = is_stock_;
-        sym_->is_const = true;
+    if (!type_.is_auto && type()->isPstruct()) {
+        type_.is_const = true;
     } else {
-        int ident = type_.ident;
-        if (vclass_ == sARGUMENT && ident == iARRAY)
-            ident = iREFARRAY;
-
-        auto dim = type_.dim.empty() ? nullptr : &type_.dim[0];
-        sym_ = NewVariable(name_, 0, ident, vclass_, type_.tag(), dim,
-                           type_.numdim(), type_.enum_struct_tag());
-        sym_->defined = true;
-        sym_->is_static = is_static_;
-
-        if (ident == iVARARGS)
-            markusage(sym_, uREAD);
-
-        sym_->is_const = type_.is_const;
-        sym_->stock = is_stock_;
+        if (type_.is_varargs)
+            markusage(this, uREAD);
     }
 
-    if (vclass_ == sGLOBAL)
-        sym_->defined = true;
+    // |this| is always const. We don't have a way to distinguish transitive
+    // const from "immutable variable", so we just skip the const legality
+    // checks here. It doesn't actually impact anything since the error is just
+    // to prevent accidental use. There are no semantics around const objects.
+    if (!is_this())
+        CheckConstOnObjectType(pos_, type_);
 
-    if (is_public_) {
-        sym_->is_public = true;
-        sym_->usage |= uREAD;
-    }
-
-    sym_->fnumber = pos_.file;
-    sym_->lnumber = pos_.line;
+    if (is_public_)
+        is_read_ = true;
 
     if (def_ok)
-        DefineSymbol(sc, sym_);
+        DefineSymbol(sc, this, vclass_);
+
+    // Track 'let shared' variables so we can check they're captured.
+    if (is_shared_)
+        sc.shared_locals().push_back(this);
 
     // LHS bind should now succeed.
     if (init_)
@@ -530,10 +565,25 @@ VarDecl::Bind(SemaContext& sc)
     return true;
 }
 
-bool
-VarDecl::BindType(SemaContext& sc)
-{
-    return sc.BindType(pos(), &type_);
+bool VarDeclBase::EnterNames(SemaContext& sc) {
+    if (vclass_ != sGLOBAL && vclass_ != sSTATIC)
+        return true;
+
+    if (!Bind(sc))
+        return false;
+
+    already_bound_ = true;
+    return true;
+}
+
+bool VarDeclBase::BindType(SemaContext& sc) {
+    return sc.BindType(pos(), &type_, CanUsePstruct());
+}
+
+bool VarDeclBase::CanUsePstruct() const {
+    if (vclass_ != sGLOBAL && vclass_ != sSTATIC)
+        return false;
+    return !type_.reference && type_.dim_exprs.empty();
 }
 
 bool
@@ -548,35 +598,50 @@ SymbolExpr::BindLval(SemaContext& sc)
     return DoBind(sc, true);
 }
 
-bool
-SymbolExpr::DoBind(SemaContext& sc, bool is_lval)
-{
+bool SymbolExpr::DoBind(SemaContext& sc, bool is_lval) {
     AutoErrorPos aep(pos_);
 
-    if (Parser::sInPreprocessor) {
-        Parser::sDetectedIllegalPreprocessorSymbols = true;
+    if (sc.cc().in_preprocessor()) {
+        sc.cc().detected_illegal_preproc_symbols() = true;
 
         report(pos_, 230) << name_;
     }
 
-    sym_ = FindSymbol(sc, name_);
-    if (!sym_) {
+    ResolvedSymbol rs;
+    if (!ResolveSymbol(&sc, sc.scope(), name_, &rs, kResolveIdent | kResolveType)) {
         report(pos_, 17) << name_;
         return false;
     }
 
+    decl_ = rs.decl;
+
+    if (auto fun = decl_->as<FunctionDecl>()) {
+        assert(fun->canonical());
+        decl_ = fun->canonical();
+    }
+
+    // Handle upvars.
+    if (rs.enclosure) {
+        auto var = decl_->to<VarDeclBase>();
+
+        if (var->is_shared())
+            rs.enclosure->AddSharedVar(var);
+
+        decl_ = sc.func()->AddUpvar(pos_, rs.enclosure, var);
+    }
+
     if (!is_lval)
-        markusage(sym_, uREAD);
+        markusage(decl_, uREAD);
     return true;
 }
 
-bool
-ThisExpr::Bind(SemaContext& sc)
-{
+bool ThisExpr::Bind(SemaContext& sc) {
     AutoErrorPos aep(pos_);
 
-    sym_ = FindSymbol(sc, gAtoms.add("this"));
-    if (!sym_) {
+    if (auto decl = FindSymbol(sc, sc.cc().atom("this")))
+        decl_ = decl->as<VarDeclBase>();
+
+    if (!decl_) {
         error(pos_, 166);
         return false;
     }
@@ -621,17 +686,11 @@ ArrayExpr::Bind(SemaContext& sc)
     return ok;
 }
 
-bool
-SizeofExpr::Bind(SemaContext& sc)
-{
+bool SizeofExpr::Bind(SemaContext& sc) {
     AutoErrorPos aep(pos_);
 
-    sym_ = FindSymbol(sc, ident_);
-    if (!sym_) {
-        report(pos_, 17) << ident_;
+    if (!child_->Bind(sc))
         return false;
-    }
-    markusage(sym_, uREAD);
     return true;
 }
 
@@ -662,14 +721,22 @@ bool
 NewArrayExpr::Bind(SemaContext& sc)
 {
     if (analyzed())
-        return analysis_result();
+        return sema_result() != nullptr;
 
     if (!sc.BindType(pos_, &type_))
         return false;
 
+    std::vector<int> dims;
+    for (size_t i = 0; i < exprs_.size(); i++)
+        dims.emplace_back(0);
+
+    auto array_type = sc.cc().types()->defineArray(type_.type(), dims.data(), (int)dims.size());
+    type_ = TypenameInfo(array_type);
+
     bool ok = true;
     for (const auto& expr : exprs_)
-        ok &= expr->Bind(sc);
+        if (expr)
+            ok &= expr->Bind(sc);
     return ok;
 }
 
@@ -698,26 +765,6 @@ ReturnStmt::Bind(SemaContext& sc)
     if (!expr_)
         return true;
 
-    if (!expr_->Bind(sc))
-        return false;
-
-    // Do some peeking to see if this really returns an array. This is a
-    // compatibility hack.
-    if (auto sym_expr = expr_->as<SymbolExpr>()) {
-        if (auto sym = sym_expr->sym()) {
-            if (sym->ident == iARRAY || sym->ident == iREFARRAY)
-                sc.func_node()->set_maybe_returns_array();
-        }
-    }
-
-    return true;
-}
-
-bool
-ExitStmt::Bind(SemaContext& sc)
-{
-    if (!expr_)
-        return true;
     return expr_->Bind(sc);
 }
 
@@ -766,121 +813,117 @@ SwitchStmt::Bind(SemaContext& sc)
     return ok;
 }
 
-bool
-FunctionDecl::EnterNames(SemaContext& sc)
-{
-    symbol* sym = nullptr;
-    if (!decl_.opertok) {
-        // Handle forwards.
-        sym = FindSymbol(sc, name_);
-        if (sym && !CanRedefine(sym))
+bool FunctionDecl::EnterNames(SemaContext& sc) {
+    FunctionDecl* other = nullptr;
+    // Handle forwards.
+    if (Decl* found = FindSymbol(sc, name_)) {
+        if ((other = CanRedefine(found)) == nullptr)
             return false;
+        assert(!other || !other->proto_or_impl_);
     }
 
-    if (!sym) {
+    if (other) {
+        proto_or_impl_ = other;
+        other->proto_or_impl_ = this;
+    } else {
         auto scope = is_static() ? sSTATIC : sGLOBAL;
-        sym = new symbol(name_, 0, iFUNCTN, scope, 0);
-        if (decl_.opertok)
-            sym->is_operator = true;
-
-        DefineSymbol(sc, sym);
+        DefineSymbol(sc, this, scope);
     }
-
-    if (body())
-        sym->function()->node = this;
-    else if (is_forward())
-        sym->function()->forward = this;
-
-    sym_ = sym;
     return true;
 }
 
-bool
-FunctionDecl::CanRedefine(symbol* sym)
-{
-    if (sym->ident != iFUNCTN) {
+FunctionDecl* FunctionDecl::CanRedefine(Decl* other_decl) {
+    FunctionDecl* fun = other_decl->as<FunctionDecl>();
+    if (!fun) {
         report(pos_, 21) << name_;
-        return false;
+        return nullptr;
     }
 
-    auto data = sym->function();
-    if (data->forward && !is_forward() && !is_native() && !is_stock() && !is_static()) {
+    if (fun->is_forward() && !is_forward() && !is_native() && !is_stock() && !is_static()) {
         if (!is_public()) {
-            report(pos_, 245) << sym->name();
+            report(pos_, 245) << name_;
 
             set_is_public();
-            return true;
+            return fun;
         }
 
-        if (data->node) {
+        if (fun->impl()) {
             report(pos_, 21) << name_;
-            return false;
+            return nullptr;
         }
-        return true;
+        return fun;
     }
 
-    if (data->node) {
-        if (is_forward() && !data->node->is_public()) {
+    if (fun->body()) {
+        if (is_forward() && !fun->is_public()) {
             report(pos_, 412) << name_;
-            return false;
+            return nullptr;
         }
-        if (body() && !data->forward) {
+        if (body()) {
             report(pos_, 21) << name_;
-            return false;
+            return nullptr;
         }
-        return true;
+        if (fun->proto_or_impl_) {
+            report(pos_, 21) << name_;
+            return nullptr;
+        }
+        return fun;
     }
 
-    report(pos(), 21) << sym->name();
-    return false;
+    report(pos(), 21) << name_;
+    return nullptr;
 }
 
-bool
-FunctionDecl::Bind(SemaContext& outer_sc)
-{
+bool FunctionExpr::Bind(SemaContext& sc) {
+    if (!decl_->name()) {
+        auto enclosing = sc.func();
+        uint32_t file_idx = sc.cc().sources()->GetSourceFileIndex(pos_);
+        std::string name = ".fn_expr@";
+        name += sc.cc().sources()->opened_files()[file_idx]->basename();
+        name += ":" + std::to_string(pos_.line) + ".";
+        name += std::to_string(enclosing ? enclosing->next_lambda_id()
+                                         : sc.sema()->next_fun_expr_count());
+        decl_->set_name(sc.cc().atom(name));
+    }
+
+    if (sc.func())
+        sc.func()->AddReferenceTo(decl_->canonical());
+
+    return decl_->Bind(sc);
+}
+
+bool FunctionDecl::Bind(SemaContext& outer_sc) {
+    if (is_bound_)
+        return true;
+    set_is_bound();
+
+    if (outer_sc.func())
+        outer_ = outer_sc.func();
+
     if (!outer_sc.BindType(pos_, &decl_.type))
         return false;
 
-    // Only named functions get an early symbol in EnterNames.
-    if (!sym_)
-        sym_ = new symbol(decl_.name, 0, iFUNCTN, sGLOBAL, 0);
+    if (!decl_.type.dim_exprs.empty())
+        ResolveArrayType(outer_sc.sema(), pos_, &decl_.type, sLOCAL);
 
-    // This may not be set if EnterNames wasn't called (eg not a global).
-    if (body_ && !sym_->function()->node)
-        sym_->function()->node = this;
+    CheckConstOnObjectType(pos_, decl_.type);
 
     // The forward's prototype is canonical. If this symbol has a forward, we
     // don't set or override the return type when we see the public
     // implementation. Note that args are checked similarly in BindArgs.
-    if (!sym_->function()->forward || is_forward_) {
-        sym_->tag = decl_.type.tag();
-        sym_->explicit_return_type = decl_.type.is_new;
-    }
-
-    // But position info belongs to the implementation.
-    if (!sym_->function()->forward || is_public_) {
-        sym_->fnumber = pos_.file;
-        sym_->lnumber = pos_.line;
-    }
+    if (!prototype()->is_forward() || is_forward_)
+        explicit_return_type_ = decl_.type.is_new;
 
     // Ensure |this| argument exists.
-    if (this_tag_) {
-        Type* type = gTypes.find(*this_tag_);
-
+    if (this_type_) {
         typeinfo_t typeinfo = {};
-        if (symbol* enum_type = type->asEnumStruct()) {
-            typeinfo.set_tag(0);
-            typeinfo.ident = iREFARRAY;
-            typeinfo.declared_tag = *this_tag_;
-            typeinfo.dim.emplace_back(enum_type->addr());
-        } else {
-            typeinfo.set_tag(*this_tag_);
-            typeinfo.ident = iVARIABLE;
-            typeinfo.is_const = true;
-        }
+        typeinfo.set_type(this_type_);
+        // Enum structs are never const, even as |this|.
+        typeinfo.is_const = !this_type_->isEnumStruct();
 
-        auto decl = new VarDecl(pos_, gAtoms.add("this"), typeinfo, sARGUMENT, false,
-                                false, false, nullptr);
+        auto decl = new ArgDecl(pos_, outer_sc.cc().atom("this"), typeinfo, sARGUMENT,
+                                VARDECL_DEFAULT, nullptr);
+        decl->set_is_this();
         assert(args_[0] == nullptr);
         args_[0] = decl;
     }
@@ -890,43 +933,26 @@ FunctionDecl::Bind(SemaContext& outer_sc)
     for (const auto& decl : args_)
         ok &= decl->BindType(outer_sc);
 
+    // Bind default arguments with the outer scope, so they can't see other arguments.
+    for (const auto& decl : args_) {
+        if (decl && decl->init())
+            ok &= decl->init_rhs()->Bind(outer_sc);
+    }
+
     if (!ok)
         return false;
 
-    if (name_ && name_->chars()[0] == PUBLIC_CHAR) {
-        // :TODO: deprecate this syntax.
-        is_public_ = true;  // implicit public function
-        if (is_stock_)
-            error(pos(), 42);      // invalid combination of class specifiers.
-    }
-
-    if (decl_.opertok)
-        name_ = NameForOperator();
-
-    SemaContext sc(outer_sc, sym_, this);
+    SemaContext sc(outer_sc, this);
     auto restore_sc = ke::MakeScopeGuard([&outer_sc]() {
         outer_sc.sema()->set_context(&outer_sc);
     });
     sc.sema()->set_context(&sc);
 
-    if (strcmp(sym_->name(), uMAINFUNC) == 0) {
+    if (name_ && name_->str() == uMAINFUNC) {
         if (!args_.empty())
             error(pos_, 5);     /* "main()" functions may not have any arguments */
-        sym_->usage |= uREAD;   /* "main()" is the program's entry point: always used */
+        is_live_ = true;
         is_public_ = true;
-    }
-
-    if (body_ || is_native_)
-        sym_->defined = true;
-    if (is_public_)
-        sym_->is_public = true;
-    if (is_static_)
-        sym_->is_static = true;
-    if (is_stock_)
-        sym_->stock = true;
-    if (is_native_) {
-        sym_->native = true;
-        sym_->setAddr(-1);
     }
 
     ke::Maybe<AutoEnterScope> enter_scope;
@@ -937,323 +963,258 @@ FunctionDecl::Bind(SemaContext& outer_sc)
         for (const auto& arg : args_)
             ok &= arg->Bind(sc);
 
-        if (this_tag_ && ok)
-            markusage(args_[0]->sym(), uREAD);
+        if (this_type_ && ok)
+            markusage(args_[0], uREAD);
     }
 
-    if ((sym_->native || sym_->is_public || is_forward_) && decl_.type.numdim() > 0)
-        error(pos_, 141);
+    // Create FunctionType from resolved signature. This must happen after
+    // arg->Bind(), which resolves array dimensions into the arg types.
+    std::vector<QualType> ft_args;
+    bool variadic = false;
+    for (const auto& arg : args_) {
+        if (arg->type_info().is_varargs) {
+            variadic = true;
+        } else {
+            ft_args.emplace_back(arg->type());
+        }
+    }
+    FunctionType::Convention conv = outer_ ? FunctionType::Closure : FunctionType::Typed;
+    auto ft = outer_sc.cc().types()->defineFunction(
+        QualType(decl_.type.type, decl_.type.is_const), ft_args, variadic, conv);
+    set_function_type(ft);
 
     ok &= BindArgs(sc);
 
     if (body_)
         ok &= body_->Bind(sc);
 
-    if (sym_->native && alias_) {
-        auto alias_sym = FindSymbol(sc, alias_);
-        if (!alias_sym)
-            report(pos_, 17) << alias_;
-        sym_->function()->alias = alias_sym;
+    // Check for 'shared' variables that were never captured by any closure.
+    for (auto* stmt : prebody()) {
+        if (auto* var = stmt->as<VarDeclBase>()) {
+            if (var->is_shared() && !var->is_captured()) {
+                report(var->pos(), 482) << var->name()->chars();
+                ok = false;
+            }
+        }
     }
 
-    if (ok && deprecate_) {
-        sym_->documentation = new PoolString(deprecate_->chars(), deprecate_->length());
-        sym_->deprecated = true;
+    for (auto* var : sc.shared_locals()) {
+        if (!var->is_captured()) {
+            report(var->pos(), 482) << var->name()->chars();
+            ok = false;
+        }
     }
+
     return ok;
 }
 
-bool
-FunctionDecl::BindArgs(SemaContext& sc)
-{
-    std::vector<arginfo> arglist;
-
+bool FunctionDecl::BindArgs(SemaContext& sc) {
     AutoCountErrors errors;
-    for (const auto& var : args_) {
-        const auto& typeinfo = var->type();
-        symbol* argsym = var->sym();
 
-        AutoErrorPos pos(var->pos());
-
-        if (typeinfo.ident == iVARARGS) {
-            /* redimension the argument list, add the entry iVARARGS */
-            arglist.emplace_back();
-            arglist.back().type.ident = iVARARGS;
-            arglist.back().type.set_tag(typeinfo.tag());
-            continue;
-        }
-
-        Type* type = gTypes.find(typeinfo.semantic_tag());
-        if (type->isEnumStruct()) {
-            if (sym_->native)
-                error(var->pos(), 135, type->name());
-        }
-
-        /* Stack layout:
-         *   base + 0*sizeof(cell)  == previous "base"
-         *   base + 1*sizeof(cell)  == function return address
-         *   base + 2*sizeof(cell)  == number of arguments
-         *   base + 3*sizeof(cell)  == first argument of the function
-         * So the offset of each argument is "(argcnt+3) * sizeof(cell)".
-         *
-         * Since arglist has an empty terminator at the end, we actually add 2.
-         */
-        argsym->setAddr(static_cast<cell>((arglist.size() + 3) * sizeof(cell)));
-
-        arglist.emplace_back();
-        arginfo& arg = arglist.back();
-        arg.name = var->name();
-        arg.type.ident = argsym->ident;
-        arg.type.is_const = argsym->is_const;
-        arg.type.set_tag(argsym->tag);
-        arg.type.dim = typeinfo.dim;
-        arg.type.declared_tag = typeinfo.enum_struct_tag();
-
-        if (typeinfo.ident == iREFARRAY || typeinfo.ident == iARRAY) {
-            if (sc.sema()->CheckVarDecl(var) && var->init_rhs())
-                fill_arg_defvalue(sc.cc(), var, &arg);
-        } else {
-            Expr* init = var->init_rhs();
-            if (init && sc.sema()->CheckExpr(init)) {
-                assert(typeinfo.ident == iVARIABLE || typeinfo.ident == iREFERENCE);
-                arg.def = new DefaultArg();
-
-                int tag;
-                cell val;
-                if (!init->EvalConst(&val, &tag)) {
-                    error(var->pos(), 8);
-
-                    // Populate to avoid errors.
-                    val = 0;
-                    tag = typeinfo.tag();
-                }
-                arg.def->tag = tag;
-                arg.def->val = ke::Some(val);
-
-                matchtag(arg.type.tag(), arg.def->tag, MATCHTAG_COERCE);
-            }
-        }
-
-        if (arg.type.ident == iREFERENCE)
-            argsym->usage |= uREAD; /* because references are passed back */
-        if (sym_->callback || sym_->stock || sym_->is_public)
-            argsym->usage |= uREAD; /* arguments of public functions are always "used" */
+    for (auto& var : args_) {
+        if (var->type()->isReference())
+            var->set_is_read();
+        if (is_callback_ || is_public_)
+            var->set_is_read();
 
         /* arguments of a public function may not have a default value */
-        if (sym_->is_public && arg.def)
-            error(var->pos(), 59, var->name()->chars());
+        if (is_public_ && var->init_rhs())
+            report(var->pos(), 59) << var->name();
     }
 
-    // Now, see if the function already had an argument list.
-    auto& prev_args = sym_->function()->args;
-    if (prev_args.empty()) {
-        // No, replace it with the new list.
-        new (&sym_->function()->args) PoolArray<arginfo>(std::move(arglist));
+    if (!proto_or_impl_)
         return errors.ok();
-    }
 
     // If we get here, we're a public and forward pair, and we need to compare
     // to make sure the argument lists are compatible.
-    assert(sym_->function()->forward);
-    assert(sym_->function()->node);
-    token_pos_t error_pos = sym_->function()->node->pos();
+    token_pos_t error_pos = impl()->pos();
 
-    size_t fwd_argc = prev_args.size();
-    size_t impl_argc = arglist.size();
-    if (is_forward_)
-        std::swap(fwd_argc, impl_argc);
+    size_t fwd_argc = prototype()->args().size();
+    size_t impl_argc = impl()->args().size();
 
     // We allow forwards to omit arguments in their signature, so this is not
     // a straight-up equality test.
-    if (impl_argc > fwd_argc) {
+    if (this == impl() && impl_argc > fwd_argc) {
         report(error_pos, 25);
         return false;
     }
 
-    for (size_t i = 0; i < impl_argc; i++) {
-        if (!argcompare(&arglist[i], &prev_args[i]))
-            report(error_pos, 181) << arglist[i].name;
+    if (!canonical()->checked_one_signature) {
+        canonical()->checked_one_signature = true;
+        return errors.ok();
     }
-
-    // No matter what, always replace the canonical argument list with the
-    // implementation's. This is so names will bind correctly in CallExpr,
-    // though we should really kill off arglist entirely and use VarDecls.
-    if (is_public_)
-        new (&sym_->function()->args) PoolArray<arginfo>(std::move(arglist));
-
+    if (!canonical()->compared_prototype_args) {
+        if (this == impl() &&
+            prototype()->return_type()->isVoid() &&
+            return_type()->isInt() &&
+            !type_info().is_new)
+        {
+	    // We got something like:
+	    //    forward void X();
+	    //    public X()
+	    //
+	    // Switch our decl type to void.
+            update_return_type(prototype()->return_type());
+        }
+        auto impl_fun = impl();
+        auto proto_fun = prototype();
+        for (size_t i = 0; i < impl_argc; i++) {
+            if (!argcompare(impl_fun->args()[i], proto_fun->args()[i]))
+                report(error_pos, 181) << impl_fun->args()[i]->name();
+        }
+        canonical()->compared_prototype_args = true;
+    }
     return errors.ok();
-}
-
-sp::Atom*
-FunctionDecl::NameForOperator()
-{
-    std::vector<std::string> params;
-
-    int count = 0;
-    int tags[2] = {0, 0};
-    for (const auto& var : args_) {
-        if (count < 2)
-            tags[count] = var->type().tag();
-        if (var->type().ident != iVARIABLE)
-            report(pos_, 66) << var->name();
-        if (var->init_rhs())
-            report(pos_, 59) << var->name();
-        count++;
-
-        auto type = gTypes.find(var->type().tag());
-        params.emplace_back(type->name());
-    }
-
-    /* for '!', '++' and '--', count must be 1
-     * for '-', count may be 1 or 2
-     * for '=', count must be 1, and the resulttag is also important
-     * for all other (binary) operators and the special '~' operator, count must be 2
-     */
-    switch (decl_.opertok) {
-        case '!':
-        case '=':
-        case tINC:
-        case tDEC:
-            if (count != 1)
-                error(pos_, 62);
-            break;
-        case '-':
-            if (count != 1 && count != 2)
-                error(pos_, 62);
-            break;
-        default:
-            if (count != 2)
-                error(pos_, 62);
-            break;
-    }
-    if (decl_.type.ident != iVARIABLE)
-        error(pos_, 62);
-
-    std::string name =
-        "operator" + get_token_string(decl_.opertok) + "(" + ke::Join(params, ",") + ")";
-    return gAtoms.add(name);
 }
 
 bool
 PragmaUnusedStmt::Bind(SemaContext& sc)
 {
-    std::vector<symbol*> symbols;
+    std::vector<Decl*> symbols;
     for (const auto& name : names_) {
-        symbol* sym = FindSymbol(sc, name);
-        if (!sym) {
+        auto decl = FindSymbol(sc, name);
+        if (!decl || !(decl->as<VarDeclBase>() || decl->as<FunctionDecl>())) {
             report(pos_, 17) << name;
             continue;
         }
-        symbols.emplace_back(sym);
+        symbols.emplace_back(decl);
     }
 
-    new (&symbols_) PoolArray<symbol*>(symbols);
+    symbols_ = PoolArray<Decl*>(symbols);
 
     return names_.size() == symbols_.size();
 }
 
-bool
-EnumStructDecl::EnterNames(SemaContext& sc)
-{
+class EnumStructRecursionChecker final {
+  public:
+    explicit EnumStructRecursionChecker(Type* es)
+      : es_(es)
+    {}
+
+    bool CheckRecursion(Type* other) {
+        visited_.clear();
+
+        if (!Enqueue(other))
+            return false;
+
+        while (!worklist_.empty()) {
+            auto type = ke::PopBack(&worklist_);
+
+            if (auto at = type->as<ArrayType>()) {
+                // Dynamic references are ok (even though we don't allow them
+                // anyway). Fixed are problematic since it would lead to
+                // recursive construction.
+                if (at->size() == 0)
+                    continue;
+
+                if (!Enqueue(at->inner()))
+                    return false;
+            } else if (auto es = type->asEnumStruct()) {
+                for (const auto& field : es->fields()) {
+                    auto ti = field->type_info();
+                    if (ti.type && !Enqueue(ti.type))
+                        return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    bool Enqueue(Type* type) {
+        if (type == es_)
+            return false;
+
+        if (auto result = visited_.insert(type); result.second)
+            worklist_.emplace_back(type);
+        return true;
+    }
+
+  private:
+    Type* es_;
+    std::vector<Type*> worklist_;
+    std::unordered_set<Type*> visited_;
+};
+
+bool EnumStructDecl::EnterTypes(SemaContext& sc) {
+    if (!CheckTypeNameRedefinition(sc, name_, pos_))
+        return false;
+
+    type_ = sc.cc().types()->defineEnumStruct(name_, this);
+    AddScopedType(sc, type_);
+    return true;
+}
+
+bool EnumStructDecl::EnterNames(SemaContext& sc) {
     AutoCountErrors errors;
 
     AutoErrorPos error_pos(pos_);
-    root_ = DefineConstant(sc, name_, pos_, 0, sGLOBAL, 0);
-    root_->tag = gTypes.defineEnumStruct(name_->chars(), root_)->tagid();
-    root_->enumroot = true;
-    root_->ident = iENUMSTRUCT;
 
-    auto data = new EnumStructData;
-    root_->set_data(data);
+    if (!CheckNameRedefinition(sc, name(), pos_, sGLOBAL))
+        return false;
 
-    std::unordered_set<sp::Atom*> seen;
-    std::vector<symbol*> fields;
+    std::unordered_set<Atom*> seen;
+    EnumStructRecursionChecker esrc(type_);
 
-    cell position = 0;
     for (auto& field : fields_) {
-        if (!sc.BindType(field.pos, &field.decl.type))
+        if (!sc.BindType(field->pos(), &field->mutable_type_info()))
             continue;
 
-        // It's not possible to have circular references other than this, because
-        // Pawn is inherently forward-pass only.
-        if (field.decl.type.semantic_tag() == root_->tag) {
-            report(field.pos, 87) << name_;
-            continue;
-        }
+        if (!field->type_info().dim_exprs.empty()) {
+            if (!ResolveArrayType(sc.sema(), field->pos(), &field->mutable_type_info(),
+                                  sENUMFIELD)) {
+                continue;
+            }
 
-        if (field.decl.type.is_const)
-            report(field.pos, 94) << field.decl.name;
-
-        if (field.decl.type.numdim()) {
-            if (field.decl.type.ident == iARRAY) {
-                ResolveArraySize(sc.sema(), field.pos, &field.decl.type, sENUMFIELD);
-
-                if (field.decl.type.numdim() > 1) {
-                    error(field.pos, 65);
-                    continue;
-                }
-            } else {
-                error(field.pos, 81);
+            auto at = field->type()->as<ArrayType>();
+            if (at->inner()->isArray()) {
+                error(field->pos(), 65);
+                continue;
+            }
+            if (at->size() == 0) {
+                error(field->pos(), 81);
                 continue;
             }
         }
 
-        if (seen.count(field.decl.name)) {
-            report(field.pos, 103) << field.decl.name << "enum struct";
+        if (field->type()->isHeapItem()) {
+            report(field->pos(), 83) << field->name();
             continue;
         }
-        seen.emplace(field.decl.name);
 
-        symbol* child = new symbol(field.decl.name, position, iCONSTEXPR, sGLOBAL, root_->tag);
-        child->x.tags.index = field.decl.type.semantic_tag();
-        child->x.tags.field = 0;
-        child->dim.array.length = field.decl.type.numdim() ? field.decl.type.dim[0] : 0;
-        child->dim.array.level = 0;
-        child->set_parent(root_);
-        child->enumfield = true;
-        fields.emplace_back(child);
+        if (field->type_info().is_const)
+            report(field->pos(), 94) << field->name();
 
-        cell size = 1;
-        if (field.decl.type.numdim()) {
-            size = field.decl.type.tag() == pc_tag_string
-                   ? char_array_cells(field.decl.type.dim[0])
-                   : field.decl.type.dim[0];
+        if (seen.count(field->name())) {
+            report(field->pos(), 103) << field->name() << "enum struct";
+            continue;
         }
-        position += size;
+        seen.emplace(field->name());
+
+        if (!esrc.CheckRecursion(field->type().unqualified())) {
+            report(field->pos(), 87) << name_;
+            continue;
+        }
+
+        if (!field->type()->isAllowedInNativeCall())
+            type_->forbidInNativeCall();
     }
 
-    if (!position)
+    if (fields_.empty())
         report(pos_, 119) << name_;
 
-    std::vector<symbol*> methods;
     for (const auto& decl : methods_) {
         if (seen.count(decl->name())) {
             report(decl->pos(), 103) << decl->name() << "enum struct";
             continue;
         }
         seen.emplace(decl->name());
-
-        auto sym = new symbol(decl->name(), 0, iFUNCTN, sGLOBAL, 0);
-        sym->set_parent(root_);
-        decl->set_sym(sym);
-        methods.emplace_back(sym);
     }
-
-    new (&data->fields) PoolArray<symbol*>(fields);
-    new (&data->methods) PoolArray<symbol*>(methods);
-
-    assert(root_->enumroot);
-    root_->setAddr(position);
 
     return errors.ok();
 }
 
-bool
-EnumStructDecl::Bind(SemaContext& sc)
-{
-    if (!root_)
-        return false;
-
+bool EnumStructDecl::Bind(SemaContext& sc) {
     AutoCountErrors errors;
     for (const auto& fun : methods_) {
         auto inner_name = DecorateInnerName(name_, fun->decl_name());
@@ -1261,207 +1222,342 @@ EnumStructDecl::Bind(SemaContext& sc)
             continue;
 
         fun->set_name(inner_name);
-        fun->set_this_tag(root_->tag);
+        fun->set_this_type(type_);
         fun->Bind(sc);
     }
     return errors.ok();
 }
 
-sp::Atom*
-Decl::DecorateInnerName(sp::Atom* parent_name, sp::Atom* field_name)
-{
-    auto full_name = ke::StringPrintf("%s.%s", parent_name->chars(), field_name->chars());
-    return gAtoms.add(full_name);
+bool ClassDecl::EnterTypes(SemaContext& sc) {
+    if (!CheckTypeNameRedefinition(sc, name_, pos_))
+        return false;
+    type_ = sc.cc().types()->defineClass(name_, this);
+    AddScopedType(sc, type_);
+    return true;
 }
 
-bool
-MethodmapDecl::EnterNames(SemaContext& sc)
-{
+bool ClassDecl::EnterNames(SemaContext& sc) {
+    AutoCountErrors errors;
+
     AutoErrorPos error_pos(pos_);
 
-    auto old_spec = deduce_layout_spec_by_name(sc, name_);
-    if (!can_redef_layout_spec(Layout_MethodMap, old_spec))
-        report(110) << name_ << layout_spec_name(old_spec);
-
-    map_ = methodmap_add(nullptr, Layout_MethodMap, name_);
-    gTypes.defineMethodmap(name_->chars(), map_);
-
-    sym_ = declare_methodmap_symbol(sc.cc(), map_);
-    if (!sym_)
+    if (!CheckNameRedefinition(sc, name(), pos_, sGLOBAL))
         return false;
 
-    for (auto& prop : properties_) {
-        if (map_->methods.count(prop->name)) {
-            report(prop->pos, 103) << prop->name << "methodmap";
+    std::unordered_set<Atom*> seen;
+
+    for (auto& field : fields_) {
+        if (!sc.BindType(field->pos(), &field->mutable_type_info()))
             continue;
-        }
 
-        auto method = new methodmap_method_t(map_);
-        method->name = prop->name;
-        map_->methods.emplace(prop->name, method);
-
-        prop->entry = method;
-    }
-
-    for (auto& method : methods_) {
-        if (map_->methods.count(method->decl->decl_name())) {
-            report(method->decl->pos(), 103) << method->decl->decl_name() << "methodmap";
-            continue;
-        }
-
-        auto m = new methodmap_method_t(map_);
-        m->name = method->decl->decl_name();
-        if (m->name == map_->name) {
-            if (map_->ctor) {
-                report(method->decl->pos(), 113) << method->decl->name();
+        if (!field->type_info().dim_exprs.empty()) {
+            if (!ResolveArrayType(sc.sema(), field->pos(), &field->mutable_type_info(),
+                                  sCLASSFIELD)) {
                 continue;
             }
-            map_->ctor = m;
         }
-        map_->methods.emplace(m->name, m);
 
-        method->entry = m;
+        if (field->type_info().is_const)
+            report(field->pos(), 94) << field->name();
+
+        if (seen.count(field->name())) {
+            report(field->pos(), 103) << field->name() << "class";
+            continue;
+        }
+        seen.emplace(field->name());
+
+        if (!field->type()->isAllowedInNativeCall())
+            type_->forbidInNativeCall();
+    }
+
+    for (const auto& prop : properties_) {
+        if (seen.count(prop->name())) {
+            report(prop->pos(), 103) << prop->name() << "class";
+            continue;
+        }
+        seen.emplace(prop->name());
+    }
+
+    for (const auto& decl : methods_) {
+        if (seen.count(decl->name())) {
+            report(decl->pos(), 103) << decl->name() << "class";
+            continue;
+        }
+        seen.emplace(decl->name());
+
+        if (decl->is_ctor()) {
+            if (ctor_) {
+                report(decl, 485);
+                continue;
+            }
+            ctor_ = decl;
+        }
+    }
+
+    return errors.ok();
+}
+
+static Atom* DecoratePropertyAccessorName(Atom* class_name, Atom* prop_name, const char* suffix) {
+    auto full = ke::StringPrintf("%s.%s%s", class_name->chars(), prop_name->chars(), suffix);
+    return CompileContext::get().atom(full);
+}
+
+bool ClassDecl::Bind(SemaContext& sc) {
+    AutoCountErrors errors;
+    for (const auto& prop : properties_) {
+        if (!sc.BindType(prop->pos(), &prop->mutable_type_info()))
+            continue;
+
+        if (prop->type_info().dim_exprs.size() > 0) {
+            report(prop, 82);
+            continue;
+        }
+        if (prop->type_info().type->isEnumStruct()) {
+            report(prop, 117);
+            continue;
+        }
+
+        if (prop->getter() && BindGetter(sc, prop, type_)) {
+            auto name = DecoratePropertyAccessorName(name_, prop->name(), ".get");
+            prop->getter()->set_name(name);
+        }
+        if (prop->setter() && BindSetter(sc, prop, type_)) {
+            auto name = DecoratePropertyAccessorName(name_, prop->name(), ".set");
+            prop->setter()->set_name(name);
+        }
+    }
+
+    for (const auto& fun : methods_) {
+        if (fun->is_ctor()) {
+            if (fun->is_static())
+                report(fun, 175);
+
+            auto& type = fun->mutable_type_info();
+            type.set_type(sc.cc().types()->type_void());
+
+            if (!fun->is_static())
+                fun->set_this_type(type_);
+        } else if (!fun->is_static()) {
+            fun->set_this_type(type_);
+        }
+
+        if (!fun->Bind(sc))
+            continue;
+
+        if (fun->is_ctor() && fun->signature()->variadic())
+            report(fun, 486);
+
+        fun->set_name(DecorateInnerName(name_, fun->decl_name()));
+    }
+    return errors.ok();
+}
+
+Atom*
+Decl::DecorateInnerName(Atom* parent_name, Atom* field_name)
+{
+    auto full_name = ke::StringPrintf("%s.%s", parent_name->chars(), field_name->chars());
+    return CompileContext::get().atom(full_name);
+}
+
+bool MethodmapDecl::EnterTypes(SemaContext& sc) {
+    assert(sc.scope()->IsGlobalOrFileStatic());
+    if (auto type = ResolveType(sc, name_)) {
+        if (!type->isEnum()) {
+            report(pos_, 432) << name_;
+            return false;
+        }
+        type->setMethodmap(this);
+        type_ = type;
+    } else {
+        type_ = sc.cc().types()->defineMethodmap(name_, this);
+        AddScopedType(sc, type_);
     }
     return true;
 }
 
-bool
-MethodmapDecl::Bind(SemaContext& sc)
-{
+bool MethodmapDecl::EnterNames(SemaContext& sc) {
+    AutoErrorPos error_pos(pos_);
+
+    auto& cc = sc.cc();
+    if (auto prev_decl = FindSymbol(cc.globals(), name_)) {
+        auto ed = prev_decl->as<EnumDecl>();
+        if (!ed) {
+            report(pos_, 11) << name_;
+            return false;
+        }
+        if (ed->mm()) {
+            report(pos_, 443) << name_;
+            return false;
+        }
+        ed->set_mm(this);
+    }
+
+    std::unordered_map<Atom*, Decl*> names;
+    for (auto& prop : properties_) {
+        if (names.count(prop->name())) {
+            report(prop, 103) << prop->name() << "methodmap";
+            continue;
+        }
+        names.emplace(prop->name(), prop);
+    }
+
+    for (auto& method : methods_) {
+        if (names.count(method->decl_name())) {
+            report(method->pos(), 103) << method->decl_name() << "methodmap";
+            continue;
+        }
+        names.emplace(method->decl_name(), method);
+
+        if (method->is_dtor()) {
+            if (dtor_) {
+                report(method, 154) << method->name();
+                continue;
+            }
+
+            if (method->decl_name() != name_)
+                report(method, 440);
+
+            // Hack: modify name.
+            method->decl().name = cc.atom("~" + name_->str());
+
+            dtor_ = method;
+        } else if (method->is_ctor()) {
+            if (ctor_) {
+                report(method, 113) << method->name();
+                continue;
+            }
+            ctor_ = method;
+        }
+    }
+    return true;
+}
+
+bool MethodmapDecl::Bind(SemaContext& sc) {
     AutoCountErrors errors;
 
-    methodmap_t* extends_map = nullptr;
+    is_bound_ = true;
+
     if (extends_) {
-        if ((extends_map = methodmap_find_by_name(extends_)) == nullptr)
+        Type* parent_type = ResolveType(sc, extends_);
+        if (parent_type && parent_type->kind() == TypeKind::Methodmap)
+            parent_ = parent_type->asMethodmap();
+        if (!parent_)
             report(pos_, 102) << "methodmap" << extends_;
     }
 
-    if (extends_map) {
-        if (!extends_map->is_bound)
+    if (parent_) {
+        if (!parent_->is_bound())
             report(pos_, 409) << extends_;
 
-        for (auto iter = extends_map; iter; iter = iter->parent) {
-            if (iter == map_) {
-                extends_map = nullptr;
+        for (auto iter = parent_; iter; iter = iter->parent_) {
+            if (iter == this) {
+                parent_ = nullptr;
                 report(pos_, 410);
             }
         }
     }
 
-    map_->parent = extends_map;
-    if (map_->parent)
-        map_->nullable = map_->parent->nullable;
-
-    map_->is_bound = true;
+    if (parent_)
+        nullable_ = parent_->nullable();
 
     for (const auto& prop : properties_) {
-        if (!sc.BindType(prop->pos, &prop->type))
+        if (!sc.BindType(prop->pos(), &prop->mutable_type_info()))
             return false;
 
-        if (prop->type.numdim() > 0) {
-            report(prop->pos, 82);
+        if (prop->type_info().dim_exprs.size() > 0) {
+            report(prop, 82);
+            continue;
+        }
+        if (prop->type_info().type->isEnumStruct()) {
+            report(prop, 117);
             continue;
         }
 
-        auto method = prop->entry;
-
-        if (prop->getter && BindGetter(sc, prop)) {
-            method->getter = prop->getter->sym();
-            method->getter->set_parent(sym_);
-
-            auto name = ke::StringPrintf("%s.%s.get", name_->chars(), prop->name->chars());
-            method->getter->setName(gAtoms.add(name));
+        if (prop->getter() && BindGetter(sc, prop, type_)) {
+            auto name = DecoratePropertyAccessorName(name_, prop->name(), ".get");
+            prop->getter()->set_name(name);
         }
-        if (prop->setter && BindSetter(sc, prop)) {
-            method->setter = prop->setter->sym();
-            method->setter->set_parent(sym_);
-
-            auto name = ke::StringPrintf("%s.%s.set", name_->chars(), prop->name->chars());
-            method->setter->setName(gAtoms.add(name));
+        if (prop->setter() && BindSetter(sc, prop, type_)) {
+            auto name = DecoratePropertyAccessorName(name_, prop->name(), ".set");
+            prop->setter()->set_name(name);
         }
     }
 
     for (const auto& method : methods_) {
-        bool is_ctor = false;
-        if (method->decl->decl_name() == map_->name) {
+        if (method->is_ctor()) {
             // Constructors may not be static.
-            if (method->is_static) {
-                report(method->decl->pos(), 175);
-                continue;
-            }
-            is_ctor = true;
+            if (method->is_static())
+                report(method, 175);
 
-            auto& type = method->decl->mutable_type();
-            type.set_tag(map_->tag);
-            type.ident = iVARIABLE;
+            auto& type = method->mutable_type_info();
+            type.set_type(type_);
             type.is_new = true;
-        } else if (method->decl->type().ident == 0) {
+        } else if (method->is_dtor()) {
+            if (method->is_static())
+                report(method, 441);
+            if (method->args().size() > 1)
+                report(method, 438);
+            if (!method->is_native())
+                report(method, 118);
+
+            auto& type = method->mutable_type_info();
+            if (type.type || type.type_atom)
+                report(method, 439);
+            type.set_type(sc.cc().types()->type_void());
+            type.is_new = true;
+        } else if (!method->type_info().bindable()) {
             // Parsed as a constructor, but not using the map name. This is illegal.
-            report(method->decl->pos(), 114) << "constructor" << "methodmap" << map_->name;
+            report(method, 114) << "constructor" << "methodmap" << name_;
             continue;
         }
 
-        if (!method->is_static && !is_ctor)
-            method->decl->set_this_tag(map_->tag);
+        if (!method->is_static() && !method->is_ctor())
+            method->set_this_type(type_);
 
-        if (!method->decl->Bind(sc))
+        if (!method->Bind(sc))
             continue;
 
-        method->decl->sym()->set_parent(sym_);
-        method->decl->sym()->setName(DecorateInnerName(name_, method->decl->decl_name()));
-
-        auto m = method->entry;
-        m->target = method->decl->sym();
-        if (method->is_static)
-            m->is_static = true;
+        method->set_name(DecorateInnerName(name_, method->decl_name()));
     }
-
-    map_->keyword_nullable = nullable_;
     return errors.ok();
 }
 
-bool
-MethodmapDecl::BindGetter(SemaContext& sc, MethodmapProperty* prop)
-{
-    auto fun = prop->getter;
+bool LayoutDecl::BindGetter(SemaContext& sc, PropertyDecl* prop, Type* type) {
+    auto fun = prop->getter();
 
     // There should be no extra arguments.
-    if (fun->args().size() > 1) {
+    size_t expected_args = prop->is_static() ? 0 : 1;
+    if (fun->args().size() > expected_args) {
         report(fun->pos(), 127);
         return false;
     }
 
-    fun->set_this_tag(map_->tag);
+    if (!prop->is_static())
+        fun->set_this_type(type);
 
-    return fun->Bind(sc);
+    if (!fun->Bind(sc))
+        return false;
+    return true;
 }
 
-bool
-MethodmapDecl::BindSetter(SemaContext& sc, MethodmapProperty* prop)
-{
-    auto fun = prop->setter;
+bool LayoutDecl::BindSetter(SemaContext& sc, PropertyDecl* prop, Type* type) {
+    auto fun = prop->setter();
 
-    // Must have one extra argument taking the return type.
-    if (fun->args().size() > 2) {
-        report(prop->pos, 150) << pc_tagname(prop->type.tag());
+    size_t expected_args = prop->is_static() ? 1 : 2;
+    if (fun->args().size() != expected_args) {
+        report(prop, 150) << prop->type();
         return false;
     }
 
-    fun->set_this_tag(map_->tag);
+    if (!prop->is_static())
+        fun->set_this_type(type);
 
     if (!fun->Bind(sc))
         return false;
 
-    if (fun->args().size() <= 1) {
-        report(prop->pos, 150) << pc_tagname(prop->type.tag());
-        return false;
-    }
-
-    auto decl = fun->args()[1];
-    if (decl->type().ident != iVARIABLE || decl->init_rhs() ||
-        decl->type().tag() != prop->type.tag())
-    {
-        report(prop->pos, 150) << pc_tagname(prop->type.tag());
+    auto decl = fun->args()[expected_args - 1];
+    if (decl->init_rhs() || decl->type_info().qualified() != prop->type()) {
+        report(prop, 150) << prop->type();
         return false;
     }
     return true;
@@ -1547,3 +1643,6 @@ AutoCreateScope::~AutoCreateScope() {
     sc_.set_scope(prev_);
     sc_.set_scope_creator(prev_creator_);
 }
+
+} // namespace cc
+} // namespace sp
