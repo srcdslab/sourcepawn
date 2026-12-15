@@ -1,65 +1,54 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
 //
-//  Copyright (c) AlliedModders 2021
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
+// Copyright (c) 2021-2026 AlliedModders LLC
 //
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
 #pragma once
 
-#include <amtl/am-deque.h>
 #include <amtl/am-maybe.h>
 #include <amtl/am-string.h>
 #include <amtl/am-vector.h>
 
+#include <optional>
+#include <tuple>
+#include <variant>
+#include <vector>
+
 #include "ast-types.h"
-#include "expressions.h"
+#include "coercion-rules.h"
 #include "lexer.h"
-#include "pool-allocator.h"
+#include "constant-fold.h"
 #include "sc.h"
-#include "scvars.h"
-#include "shared/string-pool.h"
+#include "utils/pool-allocator.h"
+#include "utils/string-pool.h"
 #include "symbols.h"
 
-struct UserOperation
-{
-    UserOperation() {}
-
-    symbol* sym = nullptr;
-    int oper = 0;
-    int paramspassed;
-    bool savepri;
-    bool savealt;
-    bool swapparams;
-};
-
-typedef void (*OpFunc)();
+namespace sp {
+namespace cc {
 
 class Expr;
-class SymbolScope;
-struct StructInitField;
-struct structarg_t;
-
+class FunctionDecl;
+class LayoutMemberDecl;
+class LayoutFieldDecl;
+class MemberFunctionDecl;
+class MethodmapDecl;
+class PropertyDecl;
+class UpvarDecl;
 class SemaContext;
+class SymbolScope;
+class VarDeclBase;
+struct StructInitField;
+
+namespace ir {
+class Value;
+} // namespace ir
 
 class ParseNode : public PoolObject
 {
   public:
     explicit ParseNode(const token_pos_t& pos)
-      : pos_(pos),
-        tree_has_heap_allocs_(false)
+      : pos_(pos)
     {}
 
     virtual bool Bind(SemaContext& sc) {
@@ -73,29 +62,28 @@ class ParseNode : public PoolObject
         return pos_;
     }
 
-    bool tree_has_heap_allocs() const { return tree_has_heap_allocs_; }
-    void set_tree_has_heap_allocs(bool b) { tree_has_heap_allocs_ = b; }
-
   protected:
-    void error(const token_pos_t& pos, int number, ...);
+    void error(const token_pos_t& pos, int number);
 
   private:
     // Hide this symbol. Calls to error(pos... will get more accurate as we
     // make adjustments.
-    void error(int number, ...) = delete;
+    void error(int number) = delete;
 
   protected:
     token_pos_t pos_;
-    bool tree_has_heap_allocs_ : 1;
 };
 
 enum FlowType {
     Flow_None,
-    Flow_Break,
     Flow_Continue,
+    Flow_Break,
     Flow_Return,
-    Flow_Mixed
 };
+
+static inline bool IsTerminalFlow(FlowType type) {
+    return type == Flow_Return || type == Flow_Break;
+}
 
 class Stmt : public ParseNode
 {
@@ -110,16 +98,11 @@ class Stmt : public ParseNode
     // context.
     virtual bool EnterNames(SemaContext& sc) { return true; }
 
-    // Process any child nodes whose value is consumed.
-    virtual void ProcessUses(SemaContext& sc) = 0;
-
     // Return the last statement in a linear statement chain.
     virtual Stmt* GetLast() { return this; }
 
     FlowType flow_type() const { return flow_type_; }
     void set_flow_type(FlowType type) { flow_type_ = type; }
-
-    bool IsTerminal() const { return flow_type() != Flow_None; }
 
     StmtKind kind() const { return kind_; }
     bool is(StmtKind k) const { return kind() == k; }
@@ -136,7 +119,7 @@ class Stmt : public ParseNode
 
   private:
     StmtKind kind_ : 8;
-    FlowType flow_type_ : 3;
+    FlowType flow_type_ : 4;
 };
 
 class ChangeScopeNode : public Stmt
@@ -150,7 +133,6 @@ class ChangeScopeNode : public Stmt
 
     virtual bool EnterNames(SemaContext& sc) override;
     virtual bool Bind(SemaContext& sc) override;
-    virtual void ProcessUses(SemaContext&) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::ChangeScopeNode; }
 
@@ -174,9 +156,9 @@ class StmtList : public Stmt
         stmts_(stmts)
     {}
 
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     Stmt* GetLast() override {
         return stmts_.empty() ? this : stmts_.back();
@@ -203,8 +185,11 @@ class ParseTree : public PoolObject
 
     StmtList* stmts() { return stmts_; }
 
+    PoolArray<FunctionDecl*>& global_ctors() { return global_ctors_; }
+
   private:
     StmtList* stmts_;
+    PoolArray<FunctionDecl*> global_ctors_;
 };
 
 class BlockStmt : public StmtList
@@ -228,6 +213,24 @@ class BlockStmt : public StmtList
     SymbolScope* scope_;
 };
 
+class GlobalInitStmt final : public Stmt
+{
+  public:
+    explicit GlobalInitStmt(const token_pos_t& pos, const std::vector<VarDeclBase*>& vars)
+      : Stmt(StmtKind::GlobalInitStmt, pos),
+        vars_(vars)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::GlobalInitStmt; }
+
+    bool Bind(SemaContext& sc) override { return true; }
+
+    PoolArray<VarDeclBase*>& vars() { return vars_; }
+
+  private:
+    PoolArray<VarDeclBase*> vars_;
+};
+
 class BreakStmt : public Stmt
 {
   public:
@@ -236,8 +239,6 @@ class BreakStmt : public Stmt
     {
         set_flow_type(Flow_Break);
     }
-
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::BreakStmt; }
 };
@@ -251,125 +252,231 @@ class ContinueStmt : public Stmt
         set_flow_type(Flow_Continue);
     }
 
-    void ProcessUses(SemaContext& sc) override {}
-
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::ContinueStmt; }
 };
 
 class StaticAssertStmt : public Stmt
 {
   public:
-    explicit StaticAssertStmt(const token_pos_t& pos, Expr* expr, PoolString* text)
+    explicit StaticAssertStmt(const token_pos_t& pos, Expr* expr, Atom* text)
       : Stmt(StmtKind::StaticAssertStmt, pos),
         expr_(expr),
         text_(text)
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::StaticAssertStmt; }
 
     Expr* expr() const { return expr_; }
-    PoolString* text() const { return text_; }
+    Expr* set_expr(Expr* expr) { return expr_ = expr; }
+    Atom* text() const { return text_; }
 
   private:
     Expr* expr_;
-    PoolString* text_;
+    Atom* text_;
 };
 
 class Decl : public Stmt
 {
   public:
-    Decl(StmtKind kind, const token_pos_t& pos, sp::Atom* name)
+    Decl(StmtKind kind, const token_pos_t& pos, Atom* name)
       : Stmt(kind, pos),
         name_(name)
     {}
 
-    sp::Atom* name() const {
-        return name_;
-    }
+    ConstVal const_value();
+
+    char vclass();
+    bool is_const();
+    QualType type();
+
+    Atom* name() const { return name_; }
 
   protected:
-    sp::Atom* DecorateInnerName(sp::Atom* parent_name, sp::Atom* field_name);
+    Atom* DecorateInnerName(Atom* parent_name, Atom* field_name);
 
   protected:
-    sp::Atom* name_;
+    Atom* name_;
+
+  public:
+    // :TODO: remove.
+    Decl* next = nullptr;
 };
 
 class BinaryExpr;
 
-class VarDecl : public Decl
+enum VarDeclFlags {
+    VARDECL_DEFAULT = 0x0,
+    VARDECL_PUBLIC = 0x1,
+    VARDECL_STATIC = 0x2,
+    VARDECL_STOCK  = 0x4,
+    VARDECL_SHARED = 0x8,
+};
+
+inline VarDeclFlags operator|(VarDeclFlags a, VarDeclFlags b) {
+    return VarDeclFlags(static_cast<int>(a) | static_cast<int>(b));
+}
+inline VarDeclFlags& operator|=(VarDeclFlags& a, VarDeclFlags b) {
+    a = a | b;
+    return a;
+}
+
+class VarDeclBase : public Decl
 {
   public:
-    VarDecl(const token_pos_t& pos, sp::Atom* name, const typeinfo_t& type, int vclass,
-            bool is_public, bool is_static, bool is_stock, Expr* initializer);
+    VarDeclBase(StmtKind kind, const token_pos_t& pos, Atom* name, const typeinfo_t& type,
+                int vclass, VarDeclFlags flags, Expr* initializer);
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
-
-    static bool is_a(Stmt* node) { return node->kind() == StmtKind::VarDecl; }
+    bool EnterNames(SemaContext& sc) override;
 
     // Bind only the typeinfo.
     bool BindType(SemaContext& sc);
 
+    bool CanUsePstruct() const;
+
+    void BindAddress(cell addr);
+
+    static bool is_a(Stmt* node) {
+        return node->kind() == StmtKind::VarDecl ||
+               node->kind() == StmtKind::ArgDecl ||
+               node->kind() == StmtKind::ConstDecl;
+    }
+
     BinaryExpr* init() const { return init_; }
     Expr* init_rhs() const;
-    int vclass() const {
-        return vclass_;
-    }
-    const typeinfo_t& type() const {
-        return type_;
-    }
-    typeinfo_t* mutable_type() {
-        return &type_;
-    }
+    int vclass() const { return vclass_; }
+    const typeinfo_t& type_info() const { return type_; }
+    typeinfo_t* mutable_type_info() { return &type_; }
     void set_init(Expr* expr);
+    ir::Value* sema_init_rhs() const { return sema_init_rhs_; }
+    void set_sema_init_rhs(ir::Value* rhs) { sema_init_rhs_ = rhs; }
     bool autozero() const { return autozero_; }
     void set_no_autozero() { autozero_ = false; }
-    symbol* sym() const { return sym_; }
+    bool is_public() const { return is_public_; }
+    bool is_stock() const { return is_stock_; }
+    bool is_read() const { return is_read_; }
+    void set_is_read() { is_read_ = true; }
+    bool is_written() const { return is_written_; }
+    void set_is_written() { is_written_ = true; }
+    bool implicit_dynamic_array() const { return implicit_dynamic_array_; }
+    void set_implicit_dynamic_array() { implicit_dynamic_array_ = true; }
+    Label* label() { return &addr_; }
+    cell addr() const { return addr_.offset(); }
+    QualType type() const { return type_.qualified(); }
+
+    bool is_used() const { return is_read_ || is_written_; }
+
+    bool is_emitted() const { return is_emitted_; }
+    void set_is_emitted() { is_emitted_ = true; }
+    bool is_shared() const { return is_shared_; }
+    void set_is_shared() { is_shared_ = true; }
+    bool is_captured() const { return is_captures_; }
+    void set_is_captured() { is_captures_ = true; }
+    bool is_this() const { return is_this_; }
+    void set_is_this() { is_this_ = true; }
 
   protected:
     typeinfo_t type_;
-    int vclass_; // This will be implied by scope, when we get there.
     BinaryExpr* init_ = nullptr;
+    ir::Value* sema_init_rhs_ = nullptr;
+    uint8_t vclass_ : 4; // This will be implied by scope, when we get there.
     bool is_public_ : 1;
     bool is_static_ : 1;
     bool is_stock_ : 1;
     bool autozero_ : 1;
-    symbol* sym_ = nullptr;
+    bool is_read_ : 1;
+    bool is_written_ : 1;
+    bool implicit_dynamic_array_ : 1;
+    bool is_shared_ : 1;
+    bool is_captures_ : 1;
+    bool already_bound_ : 1;
+    bool is_emitted_ : 1;
+    bool is_this_ : 1;
+    Label addr_;
+};
+
+class VarDecl : public VarDeclBase
+{
+  public:
+    VarDecl(const token_pos_t& pos, Atom* name, const typeinfo_t& type, int vclass,
+            VarDeclFlags flags, Expr* initializer)
+      : VarDeclBase(StmtKind::VarDecl, pos, name, type, vclass, flags, initializer)
+    {}
+    VarDecl(StmtKind kind, const token_pos_t& pos, Atom* name, const typeinfo_t& type, int vclass,
+            VarDeclFlags flags, Expr* initializer)
+      : VarDeclBase(kind, pos, name, type, vclass, flags, initializer)
+    {}
+
+    static bool is_a(Stmt* node) {
+        return node->kind() == StmtKind::VarDecl || node->kind() == StmtKind::ConstDecl;
+    }
+};
+
+class ArgDecl : public VarDeclBase
+{
+  public:
+    ArgDecl(const token_pos_t& pos, Atom* name, const typeinfo_t& type, int vclass,
+            VarDeclFlags flags, Expr* initializer)
+      : VarDeclBase(StmtKind::ArgDecl, pos, name, type, vclass, flags, initializer)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::ArgDecl; }
 };
 
 class ConstDecl : public VarDecl
 {
   public:
-    ConstDecl(const token_pos_t& pos, sp::Atom* name, const typeinfo_t& type, int vclass,
+    ConstDecl(const token_pos_t& pos, Atom* name, const typeinfo_t& type, int vclass,
               Expr* expr)
-      : VarDecl(pos, name, type, vclass, false, false, false, nullptr),
-        expr_(expr)
+       : VarDecl(StmtKind::ConstDecl, pos, name, type, vclass, VARDECL_DEFAULT, nullptr),
+        expr_(expr),
+        already_bound_(false)
     {}
 
-    bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
+    bool EnterNames(SemaContext& sc) override;
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::ConstDecl; }
+
+    const ConstVal& value() const { return value_; }
+    Expr* expr() const { return expr_; }
 
   private:
     Expr* expr_;
+    ConstVal value_ = ConstVal(nullptr, cell(0));
+    bool already_bound_ : 1;
 };
 
-struct EnumField {
-    EnumField(const token_pos_t& pos, sp::Atom* name, Expr* value)
-      : pos(pos), name(name), value(value)
+class EnumFieldDecl : public Decl
+{
+  public:
+    EnumFieldDecl(const token_pos_t& pos, Atom* name, Expr* value)
+      : Decl(StmtKind::EnumFieldDecl, pos, name),
+        value_(value)
     {}
-    token_pos_t pos;
-    sp::Atom* name;
-    Expr* value;
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::EnumFieldDecl; }
+
+    Expr* value() const { return value_; }
+    QualType type() const { return QualType(type_); }
+    void set_type(Type* type) { type_ = type; }
+
+    cell const_val() const { return const_val_; }
+    void set_const_val(cell const_val) { const_val_ = const_val; }
+
+  private:
+    Type* type_ = nullptr;
+    Expr* value_;
+    cell const_val_ = 0;
 };
 
 class EnumDecl : public Decl
 {
   public:
-    explicit EnumDecl(const token_pos_t& pos, int vclass, sp::Atom* label, sp::Atom* name,
-                      const std::vector<EnumField>& fields, int increment, int multiplier)
+    explicit EnumDecl(const token_pos_t& pos, int vclass, Atom* label, Atom* name,
+                      const std::vector<EnumFieldDecl*>& fields, int increment, int multiplier)
       : Decl(StmtKind::EnumDecl, pos, name),
         vclass_(vclass),
         label_(label),
@@ -378,39 +485,30 @@ class EnumDecl : public Decl
         multiplier_(multiplier)
     {}
 
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::EnumDecl; }
 
-    PoolArray<EnumField>& fields() {
-        return fields_;
-    }
-    int increment() const {
-        return increment_;
-    }
-    int multiplier() const {
-        return multiplier_;
-    }
+    PoolArray<EnumFieldDecl*>& fields() { return fields_; }
+    int increment() const { return increment_; }
+    int multiplier() const { return multiplier_; }
+    int array_size() const { return array_size_; }
+    QualType type() const { return QualType(type_); }
+
+    MethodmapDecl* mm() const { return mm_; }
+    void set_mm(MethodmapDecl* mm) { mm_ = mm; }
 
   private:
     int vclass_;
-    sp::Atom* label_;
-    PoolArray<EnumField> fields_;
+    Atom* label_;
+    PoolArray<EnumFieldDecl*> fields_;
     int increment_;
     int multiplier_;
-};
-
-struct StructField {
-    StructField(const token_pos_t& pos, sp::Atom* name, const typeinfo_t& typeinfo)
-      : pos(pos), name(name), type(typeinfo), field(nullptr)
-    {}
-
-    token_pos_t pos;
-    sp::Atom* name;
-    typeinfo_t type;
-    structarg_t* field;
+    int array_size_ = 0;
+    Type* type_ = nullptr;
+    MethodmapDecl* mm_ = nullptr;
 };
 
 // "Pawn Struct", or p-struct, a hack to effect a replacement for register_plugin()
@@ -419,71 +517,82 @@ struct StructField {
 class PstructDecl : public Decl
 {
   public:
-    PstructDecl(const token_pos_t& pos, sp::Atom* name, const std::vector<StructField>& fields)
-      : Decl(StmtKind::PstructDecl, pos, name),
-        ps_(nullptr),
-        fields_(fields)
-    {}
+    PstructDecl(const token_pos_t& pos, Atom* name, const std::vector<LayoutFieldDecl*>& fields);
 
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::PstructDecl; }
 
-    PoolArray<StructField>& fields() { return fields_; }
+    LayoutFieldDecl* FindField(Atom* name);
+
+    PoolArray<LayoutFieldDecl*>& fields() { return fields_; }
+
+    QualType type() const { return QualType(type_); }
+    void set_type(Type* type) { type_ = type; }
 
   protected:
-    pstruct_t* ps_;
-    PoolArray<StructField> fields_;
+    PoolArray<LayoutFieldDecl*> fields_;
+    Type* type_ = nullptr;
 };
 
 struct TypedefInfo : public PoolObject {
     TypedefInfo(const token_pos_t& pos, const TypenameInfo& ret_type,
-                const std::vector<declinfo_t*>& args)
+                const std::vector<declinfo_t*>& args, FunctionType::Convention conv)
      : pos(pos),
        ret_type(ret_type),
-       args(args)
+       args(args),
+       conv(conv)
     {}
     token_pos_t pos;
     TypenameInfo ret_type;
     PoolArray<declinfo_t*> args;
+    FunctionType::Convention conv;
 
-    functag_t* Bind(SemaContext& sc);
+    FunctionType* Bind(SemaContext& sc);
 };
 
 class TypedefDecl : public Decl
 {
   public:
-    explicit TypedefDecl(const token_pos_t& pos, sp::Atom* name, TypedefInfo* type)
+    TypedefDecl(const token_pos_t& pos, Atom* name, TypedefInfo* type)
       : Decl(StmtKind::TypedefDecl, pos, name),
         type_(type)
     {}
+    TypedefDecl(const token_pos_t& pos, Atom* name, typeinfo_t* ti)
+      : Decl(StmtKind::TypedefDecl, pos, name),
+        ti_(ti)
+    {}
 
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::TypedefDecl; }
 
+    TypedefInfo* typedef_info() const { return type_; }
+    typeinfo_t* ti() const { return ti_; }
+
   private:
-    TypedefInfo* type_;
-    funcenum_t* fe_ = nullptr;
+    TypedefInfo* type_ = nullptr;
+    typeinfo_t* ti_ = nullptr;
+    Type* placeholder_ = nullptr;
 };
 
 // Unsafe typeset - only supports function types. This is a transition hack for SP2.
 class TypesetDecl : public Decl
 {
   public:
-    explicit TypesetDecl(const token_pos_t& pos, sp::Atom* name,
+    explicit TypesetDecl(const token_pos_t& pos, Atom* name,
                          const std::vector<TypedefInfo*>& types)
       : Decl(StmtKind::TypesetDecl, pos, name),
         types_(types)
     {}
 
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::TypesetDecl; }
 
@@ -496,67 +605,29 @@ class TypesetDecl : public Decl
     funcenum_t* fe_ = nullptr;
 };
 
-class UsingDecl : public Decl
-{
-  public:
-    explicit UsingDecl(const token_pos_t& pos)
-      : Decl(StmtKind::UsingDecl, pos, nullptr)
-    {}
-
-    bool EnterNames(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
-
-    static bool is_a(Stmt* node) { return node->kind() == StmtKind::UsingDecl; }
-};
-
 class Expr : public ParseNode
 {
   public:
     explicit Expr(ExprKind kind, const token_pos_t& pos)
       : ParseNode(pos),
-        kind_(kind),
-        lvalue_(false),
-        can_alloc_heap_(false)
+        kind_(kind)
     {}
 
     // Flatten a series of binary expressions into a single list.
-    virtual void FlattenLogical(int token, std::vector<Expr*>* out);
+    void FlattenLogical(int token, std::vector<Expr*>* out);
 
     // Fold the expression into a constant. The expression must have been
     // bound and analyzed. False indicates the expression is non-constant.
     //
     // If an expression folds constants during analysis, it can return false
     // here. ExprToConst handles both cases.
-    virtual bool FoldToConstant() {
-        return false;
-    }
-
-    // Process any child nodes whose value is consumed.
-    virtual void ProcessUses(SemaContext& sc) = 0;
-    // Process any child nodes whose value is not consumed.
-    virtual void ProcessDiscardUses(SemaContext& sc) { ProcessUses(sc); }
 
     // Evaluate as a constant. Returns false if non-const. This is a wrapper
-    // around FoldToConstant().
-    bool EvalConst(cell* value, int* tag);
 
     // Return whether or not the expression is idempotent (eg has side effects).
-    bool HasSideEffects();
 
-    // Mark the node's value as consumed.
-    virtual void MarkUsed(SemaContext&) {}
-
-    value& val() { return val_; }
-    const value& val() const { return val_; }
-    bool lvalue() const { return lvalue_; }
-    void set_lvalue(bool lvalue) { lvalue_ = lvalue; }
-    bool can_alloc_heap() const { return can_alloc_heap_; }
-    void set_can_alloc_heap(bool b) { can_alloc_heap_ = b; }
-
-    void MarkAndProcessUses(SemaContext& sc) {
-        MarkUsed(sc);
-        ProcessUses(sc);
-    }
+    // Returns whether this is an l-value (eg can appear on the left-hand
+    // side of an assignment).
 
     ExprKind kind() const { return kind_; }
     bool is(ExprKind k) const { return kind() == k; }
@@ -571,11 +642,12 @@ class Expr : public ParseNode
         return reinterpret_cast<T*>(this);
     }
 
+    template <class T> static T* As(Expr* e) {
+        return e ? e->as<T>() : nullptr;
+    }
+
   protected:
-    value val_ = {};
     ExprKind kind_ : 8;
-    bool lvalue_ : 1;
-    bool can_alloc_heap_ : 1;
 };
 
 class UnaryExpr final : public Expr
@@ -590,20 +662,16 @@ class UnaryExpr final : public Expr
     bool Bind(SemaContext& sc) override {
         return expr_->Bind(sc);
     }
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::UnaryExpr; }
 
     int token() const { return token_; }
     Expr* expr() const { return expr_; }
     Expr* set_expr(Expr* expr) { return expr_ = expr; }
-    bool userop() const { return userop_; }
-    void set_userop() { userop_ = true; }
 
   private:
     int token_;
     Expr* expr_;
-    bool userop_ = false;
 };
 
 class BinaryExprBase : public Expr
@@ -612,7 +680,6 @@ class BinaryExprBase : public Expr
     BinaryExprBase(ExprKind kind, const token_pos_t& pos, int token, Expr* left, Expr* right);
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     int token() const { return token_; }
     Expr* left() const { return left_; }
@@ -631,16 +698,9 @@ class BinaryExpr final : public BinaryExprBase
   public:
     BinaryExpr(const token_pos_t& pos, int token, Expr* left, Expr* right);
 
-    bool FoldToConstant() override;
-
     static bool is_a(Expr* node) { return node->kind() == ExprKind::BinaryExpr; }
 
-    int oper() const { return oper_tok_; }
-    UserOperation& userop() { return userop_; }
-    UserOperation& assignop() { return assignop_; }
     void set_initializer() { initializer_ = true; }
-    cell array_copy_length() const { return array_copy_length_; }
-    void set_array_copy_length(cell len) { array_copy_length_ = len; }
     bool initializer() const { return initializer_; }
 
   private:
@@ -648,11 +708,7 @@ class BinaryExpr final : public BinaryExprBase
     bool ValidateAssignmentRHS(SemaContext& sc);
 
   private:
-    UserOperation userop_;
-    UserOperation assignop_;
-    cell array_copy_length_ = 0;
     bool initializer_ = false;
-    int oper_tok_ = 0;
 };
 
 class LogicalExpr final : public BinaryExprBase
@@ -662,7 +718,7 @@ class LogicalExpr final : public BinaryExprBase
       : BinaryExprBase(ExprKind::LogicalExpr, pos, token, left, right)
     {}
 
-    void FlattenLogical(int token, std::vector<Expr*>* out) override;
+    void FlattenLogical(int token, std::vector<Expr*>* out);
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::LogicalExpr; }
 };
@@ -674,8 +730,6 @@ struct CompareOp
     token_pos_t pos;
     int token;
     Expr* expr;
-    int oper_tok;
-    UserOperation userop = {};
 };
 
 class ChainedCompareExpr final : public Expr
@@ -689,7 +743,6 @@ class ChainedCompareExpr final : public Expr
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::ChainedCompareExpr; }
 
@@ -718,9 +771,6 @@ class TernaryExpr final : public Expr
         ok &= third_->Bind(sc);
         return ok;
     }
-    bool FoldToConstant() override;
-    void ProcessUses(SemaContext& sc) override;
-    void ProcessDiscardUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::TernaryExpr; }
 
@@ -748,21 +798,19 @@ class IncDecExpr : public Expr
     {}
 
     bool Bind(SemaContext& sc) override {
-        return expr_->Bind(sc);
+        return expr_->BindLval(sc);
     }
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::IncDecExpr; }
 
     int token() const { return token_; }
     Expr* expr() const { return expr_; }
-    UserOperation& userop() { return userop_; }
+    Expr* set_expr(Expr* expr) { return expr_ = expr; }
     bool prefix() const { return prefix_; }
 
   protected:
     int token_;
     Expr* expr_;
-    UserOperation userop_;
     bool prefix_;
 };
 
@@ -793,12 +841,14 @@ class CastExpr final : public Expr
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::CastExpr; }
 
     Expr* expr() const { return expr_; }
-    const auto& type() const { return type_; }
+    Expr* set_expr(Expr* expr) { return expr_ = expr; }
+    const auto& type_info() const { return type_; }
+    Type* type() const { return type_.type(); }
+    int token() const { return token_; }
 
   private:
     int token_;
@@ -809,77 +859,66 @@ class CastExpr final : public Expr
 class SizeofExpr final : public Expr
 {
   public:
-    SizeofExpr(const token_pos_t& pos, sp::Atom* ident, sp::Atom* field, int suffix_token, int array_levels)
+    SizeofExpr(const token_pos_t& pos, Expr* child)
       : Expr(ExprKind::SizeofExpr, pos),
-        ident_(ident),
-        field_(field),
-        suffix_token_(suffix_token),
-        array_levels_(array_levels)
+        child_(child)
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::SizeofExpr; }
 
-    sp::Atom* ident() const { return ident_; }
-    sp::Atom* field() const { return field_; }
-    int suffix_token() const { return suffix_token_; }
-    int array_levels() const { return array_levels_; }
-    symbol* sym() const { return sym_; }
+    Expr* child() const { return child_; }
 
   private:
-    sp::Atom* ident_;
-    sp::Atom* field_;
-    int suffix_token_;
-    int array_levels_;
-    symbol* sym_ = nullptr;
+    Expr* child_;
 };
 
 class SymbolExpr final : public Expr
 {
   public:
-    SymbolExpr(const token_pos_t& pos, sp::Atom* name)
+    SymbolExpr(const token_pos_t& pos, Atom* name)
       : Expr(ExprKind::SymbolExpr, pos),
         name_(name),
-        sym_(nullptr)
+        decl_(nullptr)
     {
     }
 
     bool Bind(SemaContext& sc) override;
     bool BindLval(SemaContext& sc) override;
-    void MarkUsed(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::SymbolExpr; }
 
-    symbol* sym() const { return sym_; }
+    Decl* decl() const { return decl_; }
+    void set_decl(Decl* decl) { decl_ = decl; }
+    Atom* name() const { return name_; }
 
   private:
     bool DoBind(SemaContext& sc, bool is_lval);
 
   private:
-    sp::Atom* name_;
-    symbol* sym_;
+    Atom* name_;
+    Decl* decl_;
 };
 
 class NamedArgExpr : public Expr
 {
   public:
-    NamedArgExpr(const token_pos_t& pos, sp::Atom* name, Expr* expr)
+    NamedArgExpr(const token_pos_t& pos, Atom* name, Expr* expr)
       : Expr(ExprKind::NamedArgExpr, pos),
         name(name),
         expr(expr)
     {}
 
     bool Bind(SemaContext& sc) override { return expr->Bind(sc); }
-    void ProcessUses(SemaContext& sc) override { expr->ProcessUses(sc); }
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::NamedArgExpr; }
 
-    sp::Atom* name;
+    Atom* name;
     Expr* expr;
 };
+
+using CallTarget = std::variant<std::monostate, FunctionDecl*, FunctionType*, ir::Value*>;
 
 class CallExpr final : public Expr
 {
@@ -890,29 +929,55 @@ class CallExpr final : public Expr
         target_(target),
         args_(args)
     {}
+    CallExpr(const token_pos_t& pos, int token, FunctionDecl* target, const std::vector<Expr*>& args)
+      : Expr(ExprKind::CallExpr, pos),
+        token_(token),
+        target_(nullptr),
+        args_(args),
+        resolved_target_(target)
+    {}
 
     bool Bind(SemaContext& sc) override;
-    void MarkUsed(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::CallExpr; }
 
     PoolArray<Expr*>& args() { return args_; }
     Expr* target() const { return target_; }
+    void set_target(Expr* target) { target_ = target; }
     int token() const { return token_; }
-    Expr* implicit_this() const { return implicit_this_; }
+
+    FunctionDecl* fun() const {
+        if (auto p = std::get_if<FunctionDecl*>(&resolved_target_))
+            return *p;
+        return nullptr;
+    }
+    void set_callee(FunctionDecl* fun) { resolved_target_ = fun; }
+    void set_callee(FunctionType* ft) { resolved_target_ = ft; }
+    const CallTarget& callee() const { return resolved_target_; }
+    FunctionType* callee_type();
+
+    Expr* implicit_this() const {
+        if (auto p = std::get_if<Expr*>(&implicit_this_))
+            return *p;
+        return nullptr;
+    }
     void set_implicit_this(Expr* expr) { implicit_this_ = expr; }
-    symbol* sym() const { return sym_; }
-    void set_sym(symbol* sym) { sym_ = sym; }
+
+    Type* ctor_type() const {
+        if (auto p = std::get_if<Type*>(&implicit_this_))
+            return *p;
+        return nullptr;
+    }
+    void set_ctor_type(Type* type) { implicit_this_ = type; }
 
   private:
-    bool ProcessArg(SemaContext& sc, arginfo* arg, Expr* param, unsigned int pos);
+    bool ProcessArg(SemaContext& sc, VarDecl* arg, Expr* param, unsigned int pos);
 
     int token_;
     Expr* target_;
     PoolArray<Expr*> args_;
-    symbol* sym_ = nullptr;
-    Expr* implicit_this_ = nullptr;
+    CallTarget resolved_target_;
+    std::variant<std::monostate, Expr*, Type*> implicit_this_;
 };
 
 class EmitOnlyExpr : public Expr
@@ -928,44 +993,26 @@ class EmitOnlyExpr : public Expr
     }
 };
 
-class CallUserOpExpr final : public EmitOnlyExpr
-{
-  public:
-    CallUserOpExpr(const UserOperation& userop, Expr* expr);
-
-    void ProcessUses(SemaContext& sc) override;
-
-    static bool is_a(Expr* node) { return node->kind() == ExprKind::CallUserOpExpr; }
-
-    const UserOperation& userop() const { return userop_; }
-    Expr* expr() const { return expr_; }
-
-  private:
-    UserOperation userop_;
-    Expr* expr_;
-};
-
 class DefaultArgExpr final : public Expr
 {
   public:
-    DefaultArgExpr(const token_pos_t& pos, arginfo* arg);
+    DefaultArgExpr(const token_pos_t& pos, ArgDecl* arg);
 
     bool Bind(SemaContext& sc) override { return true; }
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::DefaultArgExpr; }
 
-    arginfo* arg() { return arg_; }
-    void set_arg(arginfo* arg) { arg_ = arg; }
+    ArgDecl* arg() { return arg_; }
+    void set_arg(ArgDecl* arg) { arg_ = arg; }
 
   private:
-    arginfo* arg_;
+    ArgDecl* arg_;
 };
 
 class FieldAccessExpr final : public Expr
 {
   public:
-    FieldAccessExpr(const token_pos_t& pos, int tok, Expr* base, sp::Atom* name)
+    FieldAccessExpr(const token_pos_t& pos, int tok, Expr* base, Atom* name)
       : Expr(ExprKind::FieldAccessExpr, pos),
         token_(tok),
         base_(base),
@@ -975,26 +1022,21 @@ class FieldAccessExpr final : public Expr
     bool Bind(SemaContext& sc) override {
         return base_->Bind(sc);
     }
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::FieldAccessExpr; }
 
     int token() const { return token_; }
     Expr* base() const { return base_; }
     Expr* set_base(Expr* base) { return base_ = base; }
-    sp::Atom* name() const { return name_; }
-    symbol* field() const { return field_; }
-    void set_field(symbol* field) { field_ = field; }
-
-    methodmap_method_t* method() const { return method_; }
-    void set_method(methodmap_method_t* method) { method_ = method; }
+    Atom* name() const { return name_; }
+    Decl* resolved() const { return resolved_; }
+    void set_resolved(Decl* resolved) { resolved_ = resolved; }
 
   private:
     int token_;
     Expr* base_;
-    sp::Atom* name_;
-    methodmap_method_t* method_ = nullptr;
-    symbol* field_ = nullptr;
+    Atom* name_;
+    Decl* resolved_;
 };
 
 class IndexExpr final : public Expr
@@ -1008,10 +1050,10 @@ class IndexExpr final : public Expr
 
     bool Bind(SemaContext& sc) override {
         bool ok = base_->Bind(sc);
-        ok &= expr_->Bind(sc);
+        if (expr_)
+            ok &= expr_->Bind(sc);
         return ok;
     }
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::IndexExpr; }
 
@@ -1025,21 +1067,6 @@ class IndexExpr final : public Expr
     Expr* expr_;
 };
 
-class RvalueExpr final : public EmitOnlyExpr
-{
-  public:
-    explicit RvalueExpr(Expr* expr);
-
-    void ProcessUses(SemaContext& sc) override;
-
-    static bool is_a(Expr* node) { return node->kind() == ExprKind::RvalueExpr; }
-
-    Expr* expr() const { return expr_; }
-
-  private:
-    Expr* expr_;
-};
-
 class CommaExpr final : public Expr
 {
   public:
@@ -1049,8 +1076,6 @@ class CommaExpr final : public Expr
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
-    void ProcessDiscardUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::CommaExpr; }
 
@@ -1064,19 +1089,17 @@ class ThisExpr final : public Expr
 {
   public:
     explicit ThisExpr(const token_pos_t& pos)
-      : Expr(ExprKind::ThisExpr, pos),
-        sym_(nullptr)
+      : Expr(ExprKind::ThisExpr, pos)
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext&) override {}
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::ThisExpr; }
 
-    symbol* sym() const { return sym_; }
+    VarDeclBase* decl() const { return decl_; }
 
   private:
-    symbol* sym_;
+    VarDeclBase* decl_ = nullptr;
 };
 
 class NullExpr final : public Expr
@@ -1086,70 +1109,51 @@ class NullExpr final : public Expr
       : Expr(ExprKind::NullExpr, pos)
     {}
 
-    void ProcessUses(SemaContext&) override {}
-
     static bool is_a(Expr* node) { return node->kind() == ExprKind::NullExpr; }
 };
 
-class TaggedValueExpr : public Expr
+class NumberExpr : public Expr
 {
   public:
-    TaggedValueExpr(const token_pos_t& pos, int tag, cell value)
-      : Expr(ExprKind::TaggedValueExpr, pos),
-        tag_(tag),
-        value_(value)
+    NumberExpr(const token_pos_t& pos, Type* type, cell value)
+      : Expr(ExprKind::NumberExpr, pos),
+        val_(ConstVal(type, value))
+    {}
+    NumberExpr(const token_pos_t& pos, Type* type, int64_t value)
+      : Expr(ExprKind::NumberExpr, pos),
+        val_(ConstVal(type, value))
+    {}
+    NumberExpr(const token_pos_t& pos, Type* type, double value)
+      : Expr(ExprKind::NumberExpr, pos),
+        val_(ConstVal(type, value))
     {}
 
-    void ProcessUses(SemaContext&) override {}
+    const ConstVal& val() const { return val_; }
 
-    static bool is_a(Expr* node) { return node->kind() == ExprKind::TaggedValueExpr; }
+    static bool is_a(Expr* node) { return node->kind() == ExprKind::NumberExpr; }
+    Type* type() const { return val_.type; }
 
-    int tag() const {
-        return tag_;
-    }
-    cell value() const {
-        return value_;
-    }
-
-  protected:
-    int tag_;
-    cell value_;
-};
-
-class NumberExpr final : public TaggedValueExpr
-{
-  public:
-    NumberExpr(const token_pos_t& pos, cell value)
-      : TaggedValueExpr(pos, 0, value)
-    {}
-};
-
-class FloatExpr final : public TaggedValueExpr
-{
-  public:
-    FloatExpr(const token_pos_t& pos, cell value)
-      : TaggedValueExpr(pos, sc_rationaltag, value)
-    {}
+  private:
+    ConstVal val_;
 };
 
 class StringExpr final : public Expr
 {
   public:
-    StringExpr(const token_pos_t& pos, const char* str, size_t len)
+    StringExpr(const token_pos_t& pos, Atom* atom)
       : Expr(ExprKind::StringExpr, pos),
-        text_(new PoolString(str, len))
+        text_(atom)
     {}
-
-    void ProcessUses(SemaContext&) override {}
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::StringExpr; }
 
-    PoolString* text() const {
+    Atom* text() const {
         return text_;
     }
+    void set_text(Atom* text) { text_ = text; }
 
   private:
-    PoolString* text_;
+    Atom* text_;
 };
 
 class NewArrayExpr final : public Expr
@@ -1162,25 +1166,24 @@ class NewArrayExpr final : public Expr
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::NewArrayExpr; }
 
-    int tag() { return type_.tag(); }
-    TypenameInfo& type() { return type_; }
+    Type* type() const { return type_.type(); }
+    TypenameInfo& type_info() { return type_; }
     PoolArray<Expr*>& exprs() { return exprs_; }
-    const TypenameInfo& type() const { return type_; }
+    const TypenameInfo& type_info() const { return type_; }
     bool autozero() const { return autozero_; }
     void set_no_autozero() { autozero_ = false; }
-    bool analyzed() const { return analyzed_.isValid(); }
-    bool analysis_result() const { return analyzed_.get(); }
-    void set_analysis_result(bool value) { analyzed_.init(value); }
+    bool analyzed() const { return sema_result_ != nullptr; }
+    ir::Value* sema_result() const { return sema_result_; }
+    void set_sema_result(ir::Value* result) { sema_result_ = result; }
 
   private:
     TypenameInfo type_;
     PoolArray<Expr*> exprs_;
     bool autozero_ = true;
-    ke::Maybe<bool> analyzed_;
+    ir::Value* sema_result_ = nullptr;
 };
 
 class ArrayExpr final : public Expr
@@ -1193,7 +1196,6 @@ class ArrayExpr final : public Expr
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext&) override {}
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::ArrayExpr; }
 
@@ -1209,17 +1211,16 @@ class ArrayExpr final : public Expr
     PoolArray<Expr*> exprs_;
 };
 
-struct StructInitFieldExpr : public Expr {
-    StructInitFieldExpr(sp::Atom* name, Expr* value, const token_pos_t& pos)
+class StructInitFieldExpr final : public Expr {
+  public:
+    StructInitFieldExpr(Atom* name, Expr* value, const token_pos_t& pos)
       : Expr(ExprKind::StructInitFieldExpr, pos),
         name(name), value(value)
     {}
 
-    void ProcessUses(SemaContext& sc) override { value->ProcessUses(sc); }
-
     static bool is_a(Expr* node) { return node->kind() == ExprKind::StructInitFieldExpr; }
 
-    sp::Atom* name;
+    Atom* name;
     Expr* value;
 };
 
@@ -1231,10 +1232,6 @@ class StructExpr final : public Expr
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {
-        for (const auto& field : fields_)
-            field->ProcessUses(sc);
-    }
 
     static bool is_a(Expr* node) { return node->kind() == ExprKind::StructExpr; }
 
@@ -1244,6 +1241,33 @@ class StructExpr final : public Expr
 
   private:
     PoolList<StructInitFieldExpr*> fields_;
+};
+
+class SpreadArgsExpr final : public Expr {
+  public:
+    explicit SpreadArgsExpr(const token_pos_t& pos)
+      : Expr(ExprKind::SpreadArgsExpr, pos)
+    {}
+
+    static bool is_a(Expr* node) { return node->kind() == ExprKind::SpreadArgsExpr; }
+};
+
+class FunctionExpr final : public Expr
+{
+  public:
+    FunctionExpr(const token_pos_t& pos, FunctionDecl* decl)
+      : Expr(ExprKind::FunctionExpr, pos),
+        decl_(decl)
+    {}
+
+    bool Bind(SemaContext& sc) override;
+
+    static bool is_a(Expr* node) { return node->kind() == ExprKind::FunctionExpr; }
+
+    FunctionDecl* decl() const { return decl_; }
+
+  private:
+    FunctionDecl* decl_;
 };
 
 class IfStmt : public Stmt
@@ -1257,17 +1281,19 @@ class IfStmt : public Stmt
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::IfStmt; }
 
     Expr* cond() const { return cond_; }
     Expr* set_cond(Expr* cond) { return cond_ = cond; }
+    ir::Value* sema_cond() const { return sema_cond_; }
+    void set_sema_cond(ir::Value* cond) { sema_cond_ = cond; }
     Stmt* on_true() const { return on_true_; }
     Stmt* on_false() const { return on_false_; }
 
   private:
     Expr* cond_;
+    ir::Value* sema_cond_ = nullptr;
     Stmt* on_true_;
     Stmt* on_false_;
 };
@@ -1282,16 +1308,16 @@ class ExprStmt : public Stmt
 
     bool Bind(SemaContext& sc) override { return expr_->Bind(sc); }
 
-    void ProcessUses(SemaContext& sc) override {
-        expr_->ProcessDiscardUses(sc);
-    }
-
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::ExprStmt; }
 
     Expr* expr() const { return expr_; }
+    Expr* set_expr(Expr* expr) { return expr_ = expr; }
+    ir::Value* sema_expr() const { return sema_expr_; }
+    void set_sema_expr(ir::Value* expr) { sema_expr_ = expr; }
 
   private:
     Expr* expr_;
+    ir::Value* sema_expr_ = nullptr;
 };
 
 class ReturnStmt : public Stmt
@@ -1305,44 +1331,20 @@ class ReturnStmt : public Stmt
     }
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::ReturnStmt; }
 
     Expr* expr() const { return expr_; }
     Expr* set_expr(Expr* expr) { return expr_ = expr; }
-    typeinfo_t& array() { return array_; }
-    const typeinfo_t& array() const { return array_; }
+    ir::Value* sema_expr() const { return sema_expr_; }
+    void set_sema_expr(ir::Value* expr) { sema_expr_ = expr; }
 
   private:
     bool CheckArrayReturn(SemaContext& sc);
 
   private:
     Expr* expr_;
-    typeinfo_t array_;
-};
-
-class AssertStmt : public Stmt
-{
-  public:
-    explicit AssertStmt(const token_pos_t& pos, Expr* expr)
-      : Stmt(StmtKind::AssertStmt, pos),
-        expr_(expr)
-    {}
-
-    bool Bind(SemaContext& sc) override { return expr_->Bind(sc); }
-
-    void ProcessUses(SemaContext& sc) override {
-        expr_->MarkAndProcessUses(sc);
-    }
-
-    static bool is_a(Stmt* node) { return node->kind() == StmtKind::AssertStmt; }
-
-    Expr* expr() const { return expr_; }
-    Expr* set_expr(Expr* expr) { return expr_ = expr; }
-
-  private:
-    Expr* expr_;
+    ir::Value* sema_expr_ = nullptr;
 };
 
 class DeleteStmt : public Stmt
@@ -1355,37 +1357,19 @@ class DeleteStmt : public Stmt
 
     bool Bind(SemaContext& sc) override { return expr_->Bind(sc); }
 
-    void ProcessUses(SemaContext& sc) override;
-
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::DeleteStmt; }
 
     Expr* expr() const { return expr_; }
-    methodmap_t* map() const { return map_; }
-    void set_map(methodmap_t* map) { map_ = map; }
-
-  private:
-    Expr* expr_;
-    methodmap_t* map_;
-};
-
-class ExitStmt : public Stmt
-{
-  public:
-    explicit ExitStmt(const token_pos_t& pos, Expr* expr)
-      : Stmt(StmtKind::ExitStmt, pos),
-        expr_(expr)
-    {}
-
-    bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
-
-    static bool is_a(Stmt* node) { return node->kind() == StmtKind::ExitStmt; }
-
-    Expr* expr() const { return expr_; }
     Expr* set_expr(Expr* expr) { return expr_ = expr; }
+    ir::Value* sema_expr() const { return sema_expr_; }
+    void set_sema_expr(ir::Value* expr) { sema_expr_ = expr; }
+    MethodmapDecl* map() const { return map_; }
+    void set_map(MethodmapDecl* map) { map_ = map; }
 
   private:
     Expr* expr_;
+    ir::Value* sema_expr_ = nullptr;
+    MethodmapDecl* map_;
 };
 
 class DoWhileStmt : public Stmt
@@ -1399,13 +1383,14 @@ class DoWhileStmt : public Stmt
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::DoWhileStmt; }
 
     int token() const { return token_; }
     Expr* cond() const { return cond_; }
     Expr* set_cond(Expr* expr) { return cond_ = expr; }
+    ir::Value* sema_cond() const { return sema_cond_; }
+    void set_sema_cond(ir::Value* cond) { sema_cond_ = cond; }
     Stmt* body() const { return body_; }
     bool always_taken() const { return always_taken_; }
     void set_always_taken(bool val) { always_taken_ = val; }
@@ -1415,6 +1400,7 @@ class DoWhileStmt : public Stmt
   private:
     int token_;
     Expr* cond_;
+    ir::Value* sema_cond_ = nullptr;
     Stmt* body_;
     bool always_taken_ = false;
     bool never_taken_ = false;
@@ -1433,7 +1419,6 @@ class ForStmt : public Stmt
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::ForStmt; }
 
@@ -1441,7 +1426,12 @@ class ForStmt : public Stmt
     Stmt* init() const { return init_; }
     Expr* cond() const { return cond_; }
     Expr* set_cond(Expr* cond) { return cond_ = cond; }
+    ir::Value* sema_cond() const { return sema_cond_; }
+    void set_sema_cond(ir::Value* cond) { sema_cond_ = cond; }
     Expr* advance() const { return advance_; }
+    Expr* set_advance(Expr* advance) { return advance_ = advance; }
+    ir::Value* sema_advance() const { return sema_advance_; }
+    void set_sema_advance(ir::Value* advance) { sema_advance_ = advance; }
     Stmt* body() const { return body_; }
     bool always_taken() const { return always_taken_; }
     void set_always_taken(bool val) { always_taken_ = val; }
@@ -1454,7 +1444,9 @@ class ForStmt : public Stmt
     SymbolScope* scope_;
     Stmt* init_;
     Expr* cond_;
+    ir::Value* sema_cond_ = nullptr;
     Expr* advance_;
+    ir::Value* sema_advance_ = nullptr;
     Stmt* body_;
     bool always_taken_ = false;
     bool never_taken_ = false;
@@ -1471,81 +1463,118 @@ class SwitchStmt : public Stmt
       : Stmt(StmtKind::SwitchStmt, pos),
         expr_(expr),
         default_case_(default_case),
-        cases_(std::move(cases))
+        cases_(std::move(cases)),
+        sema_cases_(cases_.size())
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::SwitchStmt; }
 
     Expr* expr() const { return expr_; }
     Expr* set_expr(Expr* expr) { return expr_ = expr; }
+    ir::Value* sema_expr() const { return sema_expr_; }
+    void set_sema_expr(ir::Value* expr) { sema_expr_ = expr; }
     Stmt* default_case() const { return default_case_; }
     const PoolArray<Case>& cases() const { return cases_; }
+    PoolArray<Case>& cases() { return cases_; }
+    PoolArray<ir::Value*>& sema_case_exprs(size_t index) { return sema_cases_[index]; }
+    const PoolArray<ir::Value*>& sema_case_exprs(size_t index) const { return sema_cases_[index]; }
+    void set_sema_case_exprs(size_t index, const std::vector<ir::Value*>& exprs) {
+        new (&sema_cases_[index]) PoolArray<ir::Value*>(exprs);
+    }
 
   private:
     Expr* expr_;
+    ir::Value* sema_expr_ = nullptr;
     Stmt* default_case_;
 
     PoolArray<Case> cases_;
+    PoolArray<PoolArray<ir::Value*>> sema_cases_;
 };
 
 class PragmaUnusedStmt : public Stmt
 {
   public:
-    PragmaUnusedStmt(const token_pos_t& pos, const std::vector<sp::Atom*>& names)
+    PragmaUnusedStmt(const token_pos_t& pos, const std::vector<Atom*>& names)
       : Stmt(StmtKind::PragmaUnusedStmt, pos),
         names_(names)
     {}
 
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override {}
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::PragmaUnusedStmt; }
 
-    PoolArray<sp::Atom*>& names() { return names_; }
-    PoolArray<symbol*>& symbols() { return symbols_; }
+    PoolArray<Atom*>& names() { return names_; }
+    PoolArray<Decl*>& symbols() { return symbols_; }
 
   private:
-    PoolArray<sp::Atom*> names_;
-    PoolArray<symbol*> symbols_;
+    PoolArray<Atom*> names_;
+    PoolArray<Decl*> symbols_;
 };
 
 class FunctionDecl : public Decl
 {
   public:
-    FunctionDecl(const token_pos_t& pos, const declinfo_t& decl);
+    FunctionDecl(const token_pos_t& pos, const declinfo_t& decl)
+      : FunctionDecl(StmtKind::FunctionDecl, pos, decl)
+    {}
+    FunctionDecl(StmtKind kind, const token_pos_t& pos, const declinfo_t& decl);
 
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
-    static bool is_a(Stmt* node) { return node->kind() == StmtKind::FunctionDecl; }
+    void AddReferenceTo(FunctionDecl* other);
+
+    static bool is_a(Stmt* node) {
+        return node->kind() == StmtKind::FunctionDecl ||
+               node->kind() == StmtKind::MemberFunctionDecl;
+    }
 
     bool IsVariadic() const;
+    uint32_t FormalArgc() const {
+        return args_.size() - (IsVariadic() ? 1 : 0);
+    }
+    int FindNamedArg(Atom* name) const;
+    bool MustReturnValue() const;
 
     const token_pos_t& end_pos() const { return end_pos_; }
     void set_end_pos(const token_pos_t& end_pos) { end_pos_ = end_pos; }
 
-    void set_alias(sp::Atom* alias) { alias_ = alias; }
-
-    const ke::Maybe<int>& this_tag() const { return this_tag_; }
-    void set_this_tag(int this_tag) {
-        if (this_tag != -1)
-            this_tag_.init(this_tag);
+    Type* this_type() const { return this_type_; }
+    void set_this_type(Type* type) {
+        assert(type);
+        this_type_ = type;
     }
 
     Stmt* body() const { return body_; }
     void set_body(Stmt* body) { body_ = body; }
 
-    void set_name(sp::Atom* name) { name_ = name; }
+    PoolList<Stmt*>& prebody() { return prebody_; }
+    const PoolList<Stmt*>& prebody() const { return prebody_; }
+
+    void set_name(Atom* name) { name_ = name; }
+    int next_lambda_id() { return lambda_count_++; }
 
     // The undecorated name.
-    sp::Atom* decl_name() const { return decl_.name; }
+    Atom* decl_name() const { return decl_.name; }
+
+    // Return the prototype version of this function, or |this| if there is
+    // only one definition.
+    FunctionDecl* prototype();
+
+    // Return the implementation version of this function, or |this| if there is
+    // only one definition. If no version has a body, this returns nullptr.
+    FunctionDecl* impl();
+
+    // Returns impl ? impl : prototype.
+    FunctionDecl* canonical();
 
     void set_is_native() { is_native_ = true; }
     bool is_native() const { return is_native_; }
+
+    void set_is_builtin() { is_builtin_ = true; }
+    bool is_builtin() const { return is_builtin_; }
 
     void set_is_forward() { is_forward_ = true; }
     bool is_forward() const { return is_forward_; }
@@ -1559,18 +1588,29 @@ class FunctionDecl : public Decl
     void set_is_static() { is_static_ = true; }
     bool is_static() const { return is_static_; }
 
-    PoolArray<VarDecl*>& args() { return args_; }
+    PoolArray<ArgDecl*>& args() { return args_; }
     const token_pos_t& pos() const { return pos_; }
 
     declinfo_t& decl() { return decl_; }
     const declinfo_t& decl() const { return decl_; }
 
-    symbol* sym() const { return sym_; }
-    void set_sym(symbol* sym) { sym_ = sym; }
+    QualType type() const { return QualType(signature_); }
+    Type* return_type() const { return signature_->return_type().unqualified(); }
+    FunctionType* signature() const { return signature_; }
 
-    const typeinfo_t& type() const { return decl_.type; }
-    typeinfo_t& mutable_type() { return decl_.type; }
+    FunctionType* function_type() const { return signature_; }
+    void set_function_type(FunctionType* ft) { signature_ = ft; }
 
+    // Only to be called when updating the type for return arrays.
+    // This should be removed when arrays are fully dynamic, or if type
+    // resolution becomes fully recursive.
+    void update_return_type(Type* type);
+
+    const typeinfo_t& type_info() const { return decl_.type; }
+    typeinfo_t& mutable_type_info() { return decl_.type; }
+
+    bool is_bound() const { return is_bound_; }
+    void set_is_bound() { is_bound_ = true; }
     bool is_analyzing() const { return is_analyzing_; }
     void set_is_analyzing(bool val) { is_analyzing_ = val; }
     bool is_analyzed() const { return analyzed_; }
@@ -1579,31 +1619,114 @@ class FunctionDecl : public Decl
         analyzed_ = true;
         analyze_result_ = val;
     }
+    bool retvalue_used() const { return retvalue_used_; }
+    void set_retvalue_used() { retvalue_used_ = true; }
+    bool is_callback() const { return is_callback_; }
+    void set_is_callback() { is_callback_ = true; }
+    bool returns_value() const { return returns_value_; }
+    void set_returns_value(bool value) { returns_value_ = value; }
+    bool is_live() const { return is_live_; }
+    void set_is_live() { is_live_ = true; }
+    bool is_global_ctor() const { return is_global_ctor_; }
+    void set_is_global_ctor() { is_global_ctor_ = true; }
+    bool maybe_used() const { return maybe_used_; }
+    void set_maybe_used() { maybe_used_ = true; }
+
+    void AddSharedVar(VarDeclBase* var);
+    UpvarDecl* AddUpvar(const token_pos_t& pos, FunctionDecl* owner, VarDeclBase* var);
+    LayoutFieldDecl* GetSharedVarField(VarDeclBase* var);
+    size_t NumUpvars() const { return upvars_.size(); }
+    UpvarDecl* GetUpvar(size_t index) const { return upvars_[index]; }
+    UpvarDecl* FindUpvarDecl(VarDeclBase* var) const;
+
+    // Adds shared object handles as copy-capture upvars, so codegen treats them uniformly.
+    void AddUpvarsForSharedObjects();
+
+    bool CheckUpvarTypes();
+
+    FunctionDecl* outer() const { return outer_; }
 
     void set_deprecate(const std::string& deprecate) { deprecate_ = new PoolString(deprecate); }
+    const char* deprecate() const {
+        return deprecate_ ? deprecate_->chars() : nullptr;
+    }
 
     SymbolScope* scope() const { return scope_; }
 
-    bool maybe_returns_array() const { return maybe_returns_array_; }
-    void set_maybe_returns_array() { maybe_returns_array_ = true; }
-
     void CheckReturnUsage();
+    bool IsVariadic();
+    bool GenerateSharedClass(SemaContext& sc);
+    void UpdateSharedClassFieldTypes();
 
-  private:
+    struct ReturnArrayInfo : public PoolObject {
+        cell_t iv_size = 0;
+        cell_t dat_addr = 0;
+        cell_t zeroes = 0;
+    };
+    ReturnArrayInfo* return_array() const { return return_array_; }
+    void set_return_array(ReturnArrayInfo* base) { return_array_ =  base; }
+
+    int32_t num_int64_slots() const { return num_int64_slots_; }
+    void set_num_int64_slots(int32_t num_int64_slots) { num_int64_slots_ = num_int64_slots; }
+    int32_t num_int32_slots() const { return num_int32_slots_; }
+    void set_num_int32_slots(int32_t num_int32_slots) { num_int32_slots_ = num_int32_slots; }
+
+    const PoolForwardList<FunctionDecl*>* refers_to() const {
+        return refers_to_;
+    }
+
+    struct CGInfo : public PoolObject {
+        Label method_id;
+        bool in_queue = false;
+    };
+    CGInfo* cg();
+
+    // Generated shared class and hidden local for captured shared vars.
+    ClassDecl* shared_class() const { return shared_class_; }
+    VarDeclBase* shared_object() const { return shared_object_; }
+
+  protected:
     bool BindArgs(SemaContext& sc);
-    bool CanRedefine(symbol* sym);
-    sp::Atom* NameForOperator();
+    FunctionDecl* CanRedefine(Decl* other);
 
-  private:
+  protected:
     token_pos_t end_pos_;
     declinfo_t decl_;
+    PoolList<Stmt*> prebody_;
     Stmt* body_ = nullptr;
-    PoolArray<VarDecl*> args_;
-    symbol* sym_ = nullptr;
+    PoolArray<ArgDecl*> args_;
     SymbolScope* scope_ = nullptr;
-    ke::Maybe<int> this_tag_;
-    sp::Atom* alias_ = nullptr;
+    Type* this_type_ = nullptr;
+    FunctionType* signature_ = nullptr;
     PoolString* deprecate_ = nullptr;
+    FunctionDecl* proto_or_impl_ = nullptr;
+    ReturnArrayInfo* return_array_ = nullptr;
+
+    // Other symbols that this symbol refers to.
+    PoolForwardList<FunctionDecl*>* refers_to_ = nullptr;
+
+    // Enclosing function (immediate parent in the nesting chain).
+    FunctionDecl* outer_ = nullptr;
+
+    // Variables this function has copy-captured from an outer function.
+    PoolList<UpvarDecl*> upvars_;
+    PoolMap<VarDeclBase*, UpvarDecl*> upvar_decls_;
+
+    // Local variables that were captured by reference in inner functions.
+    PoolMap<VarDeclBase*, LayoutFieldDecl*> shared_vars_;
+    PoolList<VarDeclBase*> shared_var_list_;
+
+    // Generated shared class and hidden local for captured shared vars.
+    ClassDecl* shared_class_ = nullptr;
+    VarDeclBase* shared_object_ = nullptr;
+
+    // Set during codegen.
+    CGInfo* cg_ = nullptr;
+
+    int32_t num_int64_slots_ = 0;
+    int32_t num_int32_slots_ = 0;
+
+    bool is_bound_ SP_BITFIELD(1);
     bool analyzed_ SP_BITFIELD(1);
     bool analyze_result_ SP_BITFIELD(1);
     bool is_public_ SP_BITFIELD(1);
@@ -1611,80 +1734,266 @@ class FunctionDecl : public Decl
     bool is_stock_ SP_BITFIELD(1);
     bool is_forward_ SP_BITFIELD(1);
     bool is_native_ SP_BITFIELD(1);
+    bool is_builtin_ SP_BITFIELD(1);
     bool is_analyzing_ SP_BITFIELD(1);
-    bool maybe_returns_array_ SP_BITFIELD(1);
+    bool explicit_return_type_ SP_BITFIELD(1);
+    bool retvalue_used_ SP_BITFIELD(1);
+    bool is_callback_ SP_BITFIELD(1);
+    bool returns_value_ SP_BITFIELD(1);  // whether any path returns a value
+    int lambda_count_ = 0;
+    bool is_live_ SP_BITFIELD(1);        // must have code generated/linkage
+    bool is_global_ctor_ SP_BITFIELD(1); // global constructor (.init)
+    bool maybe_used_ SP_BITFIELD(1);     // not necessarily live, but do not warn if unused.
+    bool checked_one_signature SP_BITFIELD(1);
+    bool compared_prototype_args SP_BITFIELD(1);
 };
 
-struct EnumStructField {
-    token_pos_t pos;
-    declinfo_t decl;
-};
-
-class EnumStructDecl : public Decl
+class LayoutDecl : public Decl
 {
   public:
-    explicit EnumStructDecl(const token_pos_t& pos, sp::Atom* name)
-      : Decl(StmtKind::EnumStructDecl, pos, name)
+    explicit LayoutDecl(StmtKind kind, const token_pos_t& pos, Atom* name)
+      : Decl(kind, pos, name)
     {}
 
+    static bool is_a(Stmt* node) {
+        return node->kind() == StmtKind::MethodmapDecl ||
+               node->kind() == StmtKind::EnumStructDecl ||
+               node->kind() == StmtKind::ClassDecl;
+    }
+
+    Decl* FindMember(Atom* name);
+
+    PoolArray<PropertyDecl*>& properties() { return properties_; }
+    const PoolArray<PropertyDecl*>& properties() const { return properties_; }
+
+    PoolArray<MemberFunctionDecl*>& methods() { return methods_; }
+    const PoolArray<MemberFunctionDecl*>& methods() const { return methods_; }
+
+    PoolArray<LayoutFieldDecl*>& fields() { return fields_; }
+    const PoolArray<LayoutFieldDecl*>& fields() const { return fields_; }
+
+  protected:
+    bool BindGetter(SemaContext& sc, PropertyDecl* prop, Type* type);
+    bool BindSetter(SemaContext& sc, PropertyDecl* prop, Type* type);
+
+    PoolArray<PropertyDecl*> properties_;
+    PoolArray<MemberFunctionDecl*> methods_;
+    PoolArray<LayoutFieldDecl*> fields_;
+};
+
+class LayoutMemberDecl : public Decl
+{
+  public:
+    LayoutMemberDecl(StmtKind kind, const token_pos_t& pos, Atom* name)
+      : Decl(kind, pos, name),
+        is_private_(false)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::LayoutFieldDecl; }
+
+    bool is_private() const { return is_private_; }
+    void set_is_private() { is_private_ = true; }
+
+  private:
+    bool is_private_ : 1;
+};
+
+class MemberFunctionDecl : public FunctionDecl
+{
+  public:
+    MemberFunctionDecl(const token_pos_t& pos, LayoutDecl* parent, const declinfo_t& decl,
+                       bool is_ctor = false, bool is_dtor = false)
+      : FunctionDecl(StmtKind::MemberFunctionDecl, pos, decl),
+        parent_(parent),
+        is_ctor_(is_ctor),
+        is_dtor_(is_dtor),
+        is_private_(false)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::MemberFunctionDecl; }
+
+    LayoutDecl* parent() const { return parent_; }
+
+    bool is_ctor() const { return is_ctor_; }
+    bool is_dtor() const { return is_dtor_; }
+
+    bool is_private() const { return is_private_; }
+    void set_is_private() { is_private_ = true; }
+
+  private:
+    LayoutDecl* parent_;
+    bool is_ctor_ : 1;
+    bool is_dtor_ : 1;
+    bool is_private_ : 1;
+};
+
+class LayoutFieldDecl : public LayoutMemberDecl
+{
+  public:
+    LayoutFieldDecl(const token_pos_t& pos, const declinfo_t& decl, Decl* parent = nullptr)
+      : LayoutMemberDecl(StmtKind::LayoutFieldDecl, pos, decl.name),
+        type_(decl.type),
+        parent_(parent)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::LayoutFieldDecl; }
+
+    const typeinfo_t& type_info() const { return type_; }
+    typeinfo_t& mutable_type_info() { return type_; }
+    QualType type() const { return type_info().qualified(); }
+
+    cell_t offset() const { return offset_; }
+    void set_offset(cell_t offset) { offset_ = offset; }
+
+    Decl* parent() const { return parent_; }
+    void set_parent(Decl* parent) { parent_ = parent; }
+
+  private:
+    typeinfo_t type_;
+    cell_t offset_;
+    Decl* parent_ = nullptr;
+};
+
+class EnumStructDecl : public LayoutDecl
+{
+  public:
+    EnumStructDecl(const token_pos_t& pos, Atom* name)
+      : LayoutDecl(StmtKind::EnumStructDecl, pos, name)
+    {}
+
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::EnumStructDecl; }
 
-    PoolArray<FunctionDecl*>& methods() { return methods_; }
-    PoolArray<EnumStructField>& fields() { return fields_; }
+    QualType type() const { return QualType(type_); }
 
   private:
-    PoolArray<FunctionDecl*> methods_;
-    PoolArray<EnumStructField> fields_;
-    symbol* root_ = nullptr;
+    Type* type_ = nullptr;
 };
 
-struct MethodmapProperty : public PoolObject {
-    token_pos_t pos;
-    typeinfo_t type;
-    sp::Atom* name = nullptr;
-    FunctionDecl* getter = nullptr;
-    FunctionDecl* setter = nullptr;
-    methodmap_method_t* entry = nullptr;
-};
-
-struct MethodmapMethod : public PoolObject {
-    bool is_static = false;
-    FunctionDecl* decl = nullptr;
-    methodmap_method_t* entry = nullptr;
-};
-
-class MethodmapDecl : public Decl
+class ClassDecl : public LayoutDecl
 {
   public:
-    explicit MethodmapDecl(const token_pos_t& pos, sp::Atom* name, bool nullable, sp::Atom* extends)
-      : Decl(StmtKind::MethodmapDecl, pos, name),
+    ClassDecl(const token_pos_t& pos, Atom* name)
+      : LayoutDecl(StmtKind::ClassDecl, pos, name)
+    {}
+
+    bool EnterTypes(SemaContext& sc);
+    bool EnterNames(SemaContext& sc) override;
+    bool Bind(SemaContext& sc) override;
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::ClassDecl; }
+
+    QualType type() const { return QualType(type_); }
+    MemberFunctionDecl* ctor() const { return ctor_; }
+
+    Decl* FindMember(Atom* name);
+
+  private:
+    Type* type_ = nullptr;
+    MemberFunctionDecl* ctor_ = nullptr;
+};
+
+class PropertyDecl : public Decl {
+  public:
+    PropertyDecl(const token_pos_t& pos, Atom* name, const typeinfo_t& type,
+                 MemberFunctionDecl* getter, MemberFunctionDecl* setter, bool is_static = false)
+      : Decl(StmtKind::PropertyDecl, pos, name),
+        type_(type),
+        getter_(getter),
+        setter_(setter),
+        is_static_(is_static)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::PropertyDecl; }
+
+    Type* property_type() const;
+
+    const typeinfo_t& type_info() const { return type_; }
+    typeinfo_t& mutable_type_info() { return type_; }
+    QualType type() const { return type_.qualified(); }
+    MemberFunctionDecl* getter() const { return getter_; }
+    MemberFunctionDecl* setter() const { return setter_; }
+    bool is_static() const { return is_static_; }
+    LayoutDecl* parent() const {
+        assert(getter_ || setter_);
+        return getter_ ? getter_->parent() : setter_->parent();
+    }
+
+  private:
+    typeinfo_t type_;
+    MemberFunctionDecl* getter_;
+    MemberFunctionDecl* setter_;
+    bool is_static_ : 1;
+};
+
+class UpvarDecl : public Decl
+{
+  public:
+    UpvarDecl(const token_pos_t& pos, VarDeclBase* var, FunctionDecl* enclosure)
+      : Decl(StmtKind::UpvarDecl, pos, var->name()),
+        var_(var),
+        enclosure_(enclosure)
+    {}
+
+    static bool is_a(Stmt* node) { return node->kind() == StmtKind::UpvarDecl; }
+
+    VarDeclBase* var() const { return var_; }
+    FunctionDecl* enclosure() const { return enclosure_; }
+    QualType type() const { return var_->type(); }
+
+    uint16_t upvar_index() const { return upvar_index_; }
+    void set_upvar_index(uint16_t index) { upvar_index_ = index; }
+
+    uint16_t shared_obj_upvar_index() const { return shared_obj_upvar_index_; }
+    void set_shared_obj_upvar_index(uint16_t index) { shared_obj_upvar_index_ = index; }
+
+  private:
+    VarDeclBase* var_;
+    FunctionDecl* enclosure_;
+    uint16_t upvar_index_ = 0;
+    uint16_t shared_obj_upvar_index_ = 0;
+};
+
+class MethodmapDecl : public LayoutDecl
+{
+  public:
+    explicit MethodmapDecl(const token_pos_t& pos, Atom* name, bool nullable, Atom* extends)
+      : LayoutDecl(StmtKind::MethodmapDecl, pos, name),
         nullable_(nullable),
+        is_bound_(false),
         extends_(extends)
     {}
 
+    bool EnterTypes(SemaContext& sc);
     bool EnterNames(SemaContext& sc) override;
     bool Bind(SemaContext& sc) override;
-    void ProcessUses(SemaContext& sc) override;
+
+    static MethodmapDecl* LookupMethodmap(Decl* decl);
 
     static bool is_a(Stmt* node) { return node->kind() == StmtKind::MethodmapDecl; }
 
-    PoolArray<MethodmapProperty*>& properties() { return properties_; }
-    PoolArray<MethodmapMethod*>& methods() { return methods_; }
+    Decl* FindMember(Atom* name);
+
+    MethodmapDecl* parent() const { return parent_; }
+    bool nullable() const { return nullable_; }
+    bool is_bound() const { return is_bound_; }
+    QualType type() const { return QualType(type_); }
+    MemberFunctionDecl* ctor() const { return ctor_; }
+    MemberFunctionDecl* dtor() const { return dtor_; }
+    Atom* extends() const { return extends_; }
 
   private:
-    bool BindGetter(SemaContext& sc, MethodmapProperty* prop);
-    bool BindSetter(SemaContext& sc, MethodmapProperty* prop);
-
-  private:
-    bool nullable_;
-    sp::Atom* extends_;
-    PoolArray<MethodmapProperty*> properties_;
-    PoolArray<MethodmapMethod*> methods_;
-
-    methodmap_t* map_ = nullptr;
-    symbol* sym_ = nullptr;
+    bool nullable_ : 1;
+    bool is_bound_ : 1;
+    Atom* extends_;
+    MethodmapDecl* parent_ = nullptr;
+    MemberFunctionDecl* ctor_ = nullptr;
+    MemberFunctionDecl* dtor_ = nullptr;
+    Type* type_ = nullptr;
 };
+
+} // namespace cc
+} // namespace sp

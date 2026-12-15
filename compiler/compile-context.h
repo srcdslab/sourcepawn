@@ -1,44 +1,38 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
 //
-//  Copyright (c) AlliedModders LLC 2021
-//  Copyright (c) ITB CompuPhase, 1997-2006
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
+// Copyright (c) 2021-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2006
 //
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
 #pragma once
 
 #include <memory>
 #include <string>
 #include <unordered_set>
 
-#include "array-data.h"
-#include "pool-allocator.h"
+#include "symbol-table.h"
+#include "utils/pool-allocator.h"
+#include "utils/string-pool.h"
 #include "source-file.h"
+#include "source-manager.h"
 #include "stl/stl-forward-list.h"
 #include "stl/stl-unordered-map.h"
 #include "stl/stl-unordered-set.h"
 #include "stl/stl-vector.h"
 
+namespace sp {
+namespace cc {
+
+class Decl;
+class FunctionDecl;
 class Lexer;
 class ReportManager;
 class SemaContext;
-class SourceManager;
 class SymbolScope;
+class Type;
+class TypeManager;
 struct CompileOptions;
-struct symbol;
 
 // The thread-safe successor to scvars.
 class CompileContext final
@@ -59,12 +53,27 @@ class CompileContext final
     void TrackFree(size_t bytes);
 
     SymbolScope* globals() const { return globals_; }
-    tr::unordered_set<symbol*>& functions() { return functions_; }
-    tr::unordered_set<symbol*>& publics() { return publics_; }
+    tr::unordered_set<FunctionDecl*>& functions() { return functions_; }
+    tr::unordered_set<FunctionDecl*>& publics() { return publics_; }
     const std::shared_ptr<Lexer>& lexer() const { return lexer_; }
     ReportManager* reports() const { return reports_.get(); }
     CompileOptions* options() const { return options_.get(); }
     SourceManager* sources() const { return sources_.get(); }
+    TypeManager* types() const { return types_.get(); }
+    StringPool* atoms() { return &atoms_; }
+
+    SymbolTable* NewSymbolTable();
+    TypeTable* NewTypeTable();
+
+    Atom* atom(const std::string& str) {
+        return atoms_.add(str);
+    }
+    Atom* atom(const char* str, size_t length) {
+        return atoms_.add(str, length);
+    }
+    Atom* atom(const char* str) {
+        return atoms_.add(str);
+    }
 
     const std::string& default_include() const { return default_include_; }
     void set_default_include(const std::string& file) { default_include_ = file; }
@@ -97,6 +106,9 @@ class CompileContext final
     size_t malloc_bytes() const { return malloc_bytes_; }
     size_t malloc_bytes_peak() const { return malloc_bytes_peak_; }
 
+    bool& in_preprocessor() { return in_preprocessor_; }
+    bool& detected_illegal_preproc_symbols() { return detected_illegal_preproc_symbols_; }
+
     PoolAllocator& allocator() { return allocator_; }
 
     // No copy construction.
@@ -105,21 +117,21 @@ class CompileContext final
     void operator =(const CompileContext&) = delete;
     void operator =(CompileContext&&) = delete;
 
-    DefaultArrayData* NewDefaultArrayData();
-    tr::vector<tr::string>* NewDebugStringList();
-    tr::unordered_map<sp::Atom*, symbol*>* NewSymbolMap();
-
   private:
     PoolAllocator allocator_;
+    tr::forward_list<SymbolTable> symbol_tables_;
+    tr::forward_list<TypeTable> type_tables_;
     SymbolScope* globals_;
     std::string default_include_;
-    tr::unordered_set<symbol*> functions_;
-    tr::unordered_set<symbol*> publics_;
+    tr::unordered_set<FunctionDecl*> functions_;
+    tr::unordered_set<FunctionDecl*> publics_;
     std::unique_ptr<CompileOptions> options_;
     std::string outfname_;
     std::string errfname_;
     std::unique_ptr<SourceManager> sources_;
     std::shared_ptr<SourceFile> inpf_org_;
+    std::unique_ptr<TypeManager> types_;
+    StringPool atoms_;
 
     // The lexer is in CompileContext rather than Parser until we can eliminate
     // PreprocExpr().
@@ -138,11 +150,13 @@ class CompileContext final
 
     SemaContext* sc_ = nullptr;
 
-    // AST attachments.
-    tr::forward_list<DefaultArrayData> default_array_data_objects_;
-    tr::forward_list<tr::vector<tr::string>> debug_strings_;
-    tr::forward_list<tr::unordered_map<sp::Atom*, symbol*>> symbol_maps_;
 
     size_t malloc_bytes_ = 0;
     size_t malloc_bytes_peak_ = 0;
+
+    bool in_preprocessor_ = false;
+    bool detected_illegal_preproc_symbols_ = false;
 };
+
+} // namespace cc
+} // namespace sp

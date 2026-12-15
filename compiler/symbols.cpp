@@ -1,77 +1,38 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
-//  Pawn compiler - Recursive descend expresion parser
 //
-//  Copyright (c) ITB CompuPhase, 1997-2005
-//  Copyright (c) AlliedModders LLC 2021
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
-//
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
+// Copyright (c) 2021-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2005
 //
 #include "symbols.h"
 
 #include "array-helpers.h"
 #include "compile-context.h"
 #include "errors.h"
+#include "ir-node.h"
 #include "lexer.h"
 #include "parser.h"
 #include "sc.h"
-#include "scvars.h"
+#include "scopes.h"
 #include "semantics.h"
 
-void
-SymbolScope::Add(symbol* sym)
-{
-    if (!symbols_) {
-        auto& cc = CompileContext::get();
-        symbols_ = cc.NewSymbolMap();
+namespace sp {
+namespace cc {
+
+void markusage(Decl* decl, int usage) {
+    if (auto upvar = decl->as<UpvarDecl>()) {
+        markusage(upvar->var(), usage);
+        return;
     }
 
-    assert(symbols_->find(sym->nameAtom()) == symbols_->end());
-    symbols_->emplace(sym->nameAtom(), sym);
-}
-
-void
-SymbolScope::AddChain(symbol* sym)
-{
-    if (!symbols_) {
-        auto& cc = CompileContext::get();
-        symbols_ = cc.NewSymbolMap();
+    if (auto var = decl->as<VarDeclBase>()) {
+        if (usage & uREAD)
+            var->set_is_read();
+        if (usage & uWRITTEN)
+            var->set_is_written();
+        return;
     }
-
-    auto iter = symbols_->find(sym->nameAtom());
-    if (iter == symbols_->end()) {
-        symbols_->emplace(sym->nameAtom(), sym);
-    } else {
-        sym->next = iter->second;
-        iter->second = sym;
-    }
-}
-
-void AddGlobal(CompileContext& cc, symbol* sym)
-{
-    assert(sym->vclass == sGLOBAL);
-
-    auto scope = cc.globals();
-    scope->AddChain(sym);
-}
-
-void
-markusage(symbol* sym, int usage)
-{
-    sym->usage |= usage;
 
     auto& cc = CompileContext::get();
     if (!cc.sema())
@@ -81,239 +42,68 @@ markusage(symbol* sym, int usage)
     if (!parent_func)
         return;
 
+    auto fun = decl->as<FunctionDecl>();
+    if (!fun)
+        return;
+    fun = fun->canonical();
+
     // The reference graph only contains outgoing edges to global or file-static
     // variables. Locals and such are computed by TestSymbols and don't need
     // special handling, there's no concept of "stock" there.
-    if (sym->vclass != sGLOBAL && sym->vclass != sSTATIC)
-        return;
-    if (sym->ident != iFUNCTN)
+    if (fun->vclass() != sGLOBAL && fun->vclass() != sSTATIC)
         return;
 
-    parent_func->add_reference_to(sym);
+    assert(parent_func->canonical() == parent_func);
+    parent_func->AddReferenceTo(decl->as<FunctionDecl>()->canonical());
 }
 
-FunctionData::FunctionData()
- : node(nullptr),
-   forward(nullptr),
-   alias(nullptr)
-{
-}
-
-symbol::symbol(sp::Atom* symname, cell symaddr, int symident, int symvclass, int symtag)
- : next(nullptr),
-   codeaddr(0),
-   vclass((char)symvclass),
-   ident((char)symident),
-   tag(symtag),
-   usage(0),
-   defined(false),
-   is_const(false),
-   stock(false),
-   is_public(false),
-   is_static(false),
-   is_struct(false),
-   callback(false),
-   native(false),
-   returns_value(false),
-   always_returns(false),
-   retvalue_used(false),
-   is_operator(false),
-   enumroot(false),
-   enumfield(false),
-   deprecated(false),
-   queued(false),
-   explicit_return_type(false),
-   x({}),
-   fnumber(0),
-   /* assume global visibility (ignored for local symbols) */
-   lnumber(0),
-   documentation(nullptr),
-   addr_(symaddr),
-   name_(nullptr),
-   parent_(nullptr),
-   child_(nullptr)
-{
-    name_ = symname;
-    if (symident == iFUNCTN)
-        data_ = new FunctionData;
-    memset(&dim, 0, sizeof(dim));
-}
-
-symbol::symbol(const symbol& other)
- : symbol(nullptr, other.addr_, other.ident, other.vclass, other.tag)
-{
-    name_ = other.name_;
-
-    usage = other.usage;
-    defined = other.defined;
-    enumroot = other.enumroot;
-    enumfield = other.enumfield;
-    callback = other.callback;
-    returns_value = other.returns_value;
-    always_returns = other.always_returns;
-    is_operator = other.is_operator;
-    native = other.native;
-    stock = other.stock;
-    is_struct = other.is_struct;
-    is_public = other.is_public;
-    is_const = other.is_const;
-    deprecated = other.deprecated;
-    documentation = other.documentation;
-    // Note: explicitly don't add queued.
-
-    x = other.x;
-}
-
-void
-symbol::add_reference_to(symbol* other)
-{
-    for (symbol* sym : function()->refers_to) {
-        if (sym == other)
-            return;
+void markusage(ir::Lvalue* lval, int usage) {
+    if (auto* var = lval->as<ir::Variable>()) {
+        markusage(var->decl(), usage);
+    } else if (auto* upvar = lval->as<ir::Upvar>()) {
+        markusage(upvar->decl(), usage);
+    } else if (auto* acc = lval->as<ir::Accessor>()) {
+        if (acc->accessor()->getter())
+            markusage(acc->accessor()->getter(), uREAD);
+        if ((usage & uWRITTEN) && acc->accessor()->setter())
+            markusage(acc->accessor()->setter(), uREAD);
     }
-    function()->refers_to.emplace_front(other);
 }
 
-bool
-symbol::must_return_value() const
-{
-    auto types = &gTypes;
-    assert(ident == iFUNCTN);
-    return retvalue_used || (explicit_return_type && tag != types->tag_void());
-}
-
-bool
-symbol::is_variadic() const
-{
-    assert(ident == iFUNCTN);
-    const auto& args = function()->args;
-    return !args.empty() && args.back().type.ident == iVARARGS;
-}
-
-symbol*
-NewVariable(sp::Atom* name, cell addr, int ident, int vclass, int tag, int dim[], int numdim,
-            int semantic_tag)
-{
-    symbol* sym;
-
-    if (ident == iARRAY || ident == iREFARRAY) {
-        symbol *parent = NULL, *top;
-        int level;
-        sym = NULL; /* to avoid a compiler warning */
-        for (level = 0; level < numdim; level++) {
-            top = new symbol(name, addr, ident, vclass, tag);
-            top->defined = true;
-            top->dim.array.length = dim[level];
-            top->dim.array.level = (short)(numdim - level - 1);
-            top->x.tags.index = (level == numdim - 1) ? semantic_tag : 0;
-            top->set_parent(parent);
-            if (parent) {
-                parent->set_array_child(top);
-            }
-            parent = top;
-            if (level == 0)
-                sym = top;
-        }
-    } else {
-        sym = new symbol(name, addr, ident, vclass, tag);
-    }
-    return sym;
-}
-
-int findnamedarg(const PoolArray<arginfo>& args, sp::Atom* name) {
-    for (int i = 0; i < args.size() && args[i].type.ident != iVARARGS; i++) {
-        if (args[i].name == name)
-            return (int)i;
-    }
-    return -1;
-}
-
-symbol*
-FindEnumStructField(Type* type, sp::Atom* name)
-{
-    symbol* sym = type->asEnumStruct();
-    if (!sym->data())
+Decl* FindEnumStructField(Type* type, Atom* name) {
+    auto decl = type->asEnumStruct();
+    if (!decl)
         return nullptr;
 
-    auto es = sym->data()->asEnumStruct();
-    for (const auto& field : es->fields) {
-        if (field->nameAtom() == name)
+    for (const auto& field : decl->fields()) {
+        if (field->name() == name)
             return field;
     }
-    for (const auto& method : es->methods) {
-        if (method->nameAtom() == name)
+    for (const auto& method : decl->methods()) {
+        if (method->decl_name() == name)
             return method;
     }
     return nullptr;
 }
 
-int
-check_operatortag(int opertok, int resulttag, const char* opername)
-{
-    assert(opername != NULL && strlen(opername) > 0);
-    switch (opertok) {
-        case '!':
-        case '<':
-        case '>':
-        case tlEQ:
-        case tlNE:
-        case tlLE:
-        case tlGE:
-            if (resulttag != pc_tag_bool) {
-                error(63, opername, "bool:"); /* operator X requires a "bool:" result tag */
-                return FALSE;
-            }
-            break;
-        case '~':
-            if (resulttag != 0) {
-                error(63, opername, "_:"); /* operator "~" requires a "_:" result tag */
-                return FALSE;
-            }
-            break;
+Decl* FindClassField(Type* type, Atom* name) {
+    auto decl = type->asClass();
+    if (!decl)
+        return nullptr;
+
+    for (const auto& field : decl->fields()) {
+        if (field->name() == name)
+            return field;
     }
-    return TRUE;
-}
-
-// Determine the set of live functions.
-void
-deduce_liveness(CompileContext& cc)
-{
-    std::vector<symbol*> work;
-
-    // The root set is all public functions.
-    for (const auto& sym : cc.publics()) {
-        if (sym->native)
-            return;
-
-        if (sym->is_public) {
-            sym->queued = true;
-            sym->usage |= uLIVE;
-            work.push_back(sym);
-        } else {
-            sym->queued = false;
-        }
+    for (const auto& prop : decl->properties()) {
+        if (prop->name() == name)
+            return prop;
     }
-
-    auto enqueue = [&](symbol* other) -> bool {
-        if (other->ident != iFUNCTN || other->queued)
-            return false;
-        other->queued = true;
-        other->usage |= uLIVE;
-        work.push_back(other);
-        return true;
-    };
-
-    // Traverse referrers to find the transitive set of live functions.
-    while (!work.empty()) {
-        symbol* live = ke::PopBack(&work);
-
-        for (const auto& other : live->function()->refers_to) {
-            if (!enqueue(other))
-                continue;
-            if (auto alias = other->function()->alias)
-                enqueue(alias);
-        }
+    for (const auto& method : decl->methods()) {
+        if (method->decl_name() == name)
+            return method;
     }
+    return nullptr;
 }
 
 enum class NewNameStatus {
@@ -322,18 +112,16 @@ enum class NewNameStatus {
     Duplicated
 };
 
-static NewNameStatus
-GetNewNameStatus(SemaContext& sc, sp::Atom* name, int vclass)
-{
+static NewNameStatus GetNewNameStatus(SemaContext& sc, Atom* name, int vclass) {
     SymbolScope* scope;
-    symbol* sym = nullptr;
-    if (sc.func_node() && sc.func_node()->is_native()) {
-        sym = sc.scope()->Find(name);
+    Decl* decl = nullptr;
+    if (sc.func() && sc.func()->is_native()) {
+        decl = sc.scope()->Find(name);
         scope = sc.scope();
     } else {
-        sym = FindSymbol(sc, name, &scope);
+        decl = FindSymbol(sc, name, &scope);
     }
-    if (!sym)
+    if (!decl)
         return NewNameStatus::Ok;
 
     SymbolScope* current = sc.ScopeForAdd();
@@ -344,13 +132,13 @@ GetNewNameStatus(SemaContext& sc, sp::Atom* name, int vclass)
     }
     if (scope == current)
         return NewNameStatus::Duplicated;
-    if (current->kind() == sARGUMENT && sym->ident == iFUNCTN)
+    if (current->kind() == sARGUMENT && decl->as<FunctionDecl>())
         return NewNameStatus::Ok;
     return NewNameStatus::Shadowed;
 }
 
 bool
-CheckNameRedefinition(SemaContext& sc, sp::Atom* name, const token_pos_t& pos, int vclass)
+CheckNameRedefinition(SemaContext& sc, Atom* name, const token_pos_t& pos, int vclass)
 {
     auto name_status = GetNewNameStatus(sc, name, vclass);
     if (name_status == NewNameStatus::Duplicated) {
@@ -362,104 +150,141 @@ CheckNameRedefinition(SemaContext& sc, sp::Atom* name, const token_pos_t& pos, i
     return true;
 }
 
-static symbol*
-NewConstant(sp::Atom* name, const token_pos_t& pos, cell val, int vclass, int tag)
-{
-    auto sym = new symbol(name, val, iCONSTEXPR, vclass, tag);
-    sym->fnumber = pos.file;
-    sym->lnumber = pos.line;
-    sym->defined = true;
-    return sym;
+bool CheckTypeNameRedefinition(SemaContext& sc, Atom* name, const token_pos_t& pos) {
+    if (!ResolveType(sc, name))
+        return true;
+    report(pos, 432) << name;
+    return false;
 }
 
-symbol*
-DefineConstant(CompileContext& cc, sp::Atom* name, cell val, int tag)
+static inline bool IsUpvar(Decl* decl) {
+    switch (decl->kind()) {
+        case StmtKind::VarDecl:
+        case StmtKind::ArgDecl:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline Type* FindType(SymbolScope* scope, Atom* name, int flags) {
+    auto type = scope->FindType(name);
+    if (!type)
+        return nullptr;
+    if ((flags & kResolveIdent) && !type->decl())
+        return nullptr;
+    return type;
+}
+
+static bool ResolveInScope(SymbolScope* scope, FunctionDecl* enclosure, Atom* name,
+                           ResolvedSymbol* rs, int flags)
 {
-    auto globals = cc.globals();
-    if (auto sym = globals->Find(name)) {
-        sym->setAddr(val);
-        sym->tag = tag;
-        return sym;
+    // Identifiers are preferred over types to match the semantics of the old
+    // algorithm where types existed above globals.
+    if (flags & kResolveIdent) {
+        if (auto decl = scope->Find(name)) {
+            if (enclosure) {
+                if (!IsUpvar(decl))
+                    return false;
+                rs->enclosure = enclosure;
+            }
+            rs->decl = decl;
+            rs->scope = scope;
+            return true;
+        }
+        if (!(flags & kResolveType))
+            return false;
     }
 
-    auto sym = NewConstant(name, {}, val, sGLOBAL, tag);
-    globals->Add(sym);
-    return sym;
-}
-
-symbol*
-DefineConstant(SemaContext& sc, sp::Atom* name, const token_pos_t& pos, cell val, int vclass,
-               int tag)
-{
-    auto sym = NewConstant(name, pos, val, vclass, tag);
-    if (CheckNameRedefinition(sc, name, pos, vclass))
-        DefineSymbol(sc, sym);
-    return sym;
-}
-
-symbol*
-FindSymbol(SymbolScope* scope, sp::Atom* name, SymbolScope** found)
-{
-    for (auto iter = scope; iter; iter = iter->parent()) {
-        if (auto sym = iter->Find(name)) {
-            if (found)
-                *found = iter;
-            return sym;
+    if (flags & kResolveType) {
+        if (auto type = FindType(scope, name, flags)) {
+            rs->scope = scope;
+            rs->type = type;
+            rs->decl = type->decl();
+            return true;
         }
     }
-    return nullptr;
+
+    return false;
 }
 
-symbol*
-FindSymbol(SemaContext& sc, sp::Atom* name, SymbolScope** found)
+bool ResolveSymbol(SemaContext* sc, SymbolScope* scope, Atom* name, ResolvedSymbol* rs, int flags)
 {
+    SymbolScope* global = nullptr;
+
+    SymbolScope* iter = scope;
+    while (iter && !iter->IsGlobalOrFileStatic()) {
+        if (ResolveInScope(iter, nullptr, name, rs, flags))
+            return true;
+        iter = iter->parent();
+    }
+
+    // Save the global scope, we'll come back to it later.
+    global = iter;
+
+    auto sc_iter = sc ? sc->outer() : nullptr;
+    while (sc_iter && sc_iter->func()) {
+        // Search enclosing scopes.
+        auto scope_iter = sc_iter->scope();
+        while (scope_iter && !scope_iter->IsGlobalOrFileStatic()) {
+            if (ResolveInScope(scope_iter, sc_iter->func(), name, rs, flags))
+                return true;
+            scope_iter = scope_iter->parent();
+        }
+        sc_iter = sc_iter->outer();
+    }
+
+    for (auto iter = global; iter; iter = iter->parent()) {
+        if (ResolveInScope(iter, nullptr, name, rs, flags))
+            return true;
+    }
+    return false;
+}
+
+Decl* FindSymbol(SymbolScope* scope, Atom* name, SymbolScope** found) {
+    ResolvedSymbol rs;
+    if (!ResolveSymbol(nullptr, scope, name, &rs, kResolveIdent))
+        return nullptr;
+    if (found)
+        *found = rs.scope;
+    assert(!rs.enclosure);
+    return rs.decl;
+}
+
+Decl* FindSymbol(SemaContext& sc, Atom* name, SymbolScope** found) {
     return FindSymbol(sc.scope(), name, found);
 }
 
-symbol*
-declare_methodmap_symbol(CompileContext& cc, methodmap_t* map)
-{
-    symbol* sym = FindSymbol(cc.globals(), map->name);
-    if (sym && sym->ident != iMETHODMAP) {
-        if (sym->ident == iCONSTEXPR) {
-            // We should only hit this on the first pass. Assert really hard that
-            // we're about to kill an enum definition and not something random.
-            assert(sym->ident == iCONSTEXPR);
-            assert(map->tag == sym->tag);
-
-            sym->ident = iMETHODMAP;
-
-            // Kill previous enumstruct properties, if any.
-            auto data = sym->data() ? sym->data()->asEnum() : nullptr;
-            map->enum_data = data;
-            sym->set_data(map);
-            return sym;
-        }
-        report(11) << map->name;
-        return nullptr;
-    }
-
-    sym = new symbol(map->name, 0, iMETHODMAP, sGLOBAL, map->tag);
-    cc.globals()->Add(sym);
-
-    sym->defined = true;
-    sym->set_data(map);
-    return sym;
+Type* ResolveType(SemaContext& sc, Atom* name) {
+    ResolvedSymbol rs;
+    if (!ResolveSymbol(&sc, sc.scope(), name, &rs, kResolveType))
+        return CompileContext::get().types()->findBuiltin(name);
+    return rs.type;
 }
 
-void
-DefineSymbol(SemaContext& sc, symbol* sym)
-{
+void AddScopedType(SemaContext& sc, Type* type) {
     auto scope = sc.ScopeForAdd();
-    if (scope->kind() == sFILE_STATIC && sym->vclass != sSTATIC) {
+    if (scope->kind() == sFILE_STATIC) {
+        assert(scope->parent()->kind() == sGLOBAL);
+        scope = scope->parent();
+    }
+    scope->AddType(type->declName(), type);
+}
+
+void DefineSymbol(SemaContext& sc, Decl* decl, int vclass) {
+    auto scope = sc.ScopeForAdd();
+    if (scope->kind() == sFILE_STATIC && vclass != sSTATIC) {
         // The default scope is global scope, but "file static" scope comes
         // earlier in the lookup hierarchy, so skip past it if we need to.
-        assert(sym->vclass == sGLOBAL);
+        assert(vclass == sGLOBAL);
         assert(scope->parent()->kind() == sGLOBAL);
         scope = scope->parent();
     }
     if (scope->kind() == sGLOBAL || scope->kind() == sFILE_STATIC)
-        scope->AddChain(sym);
+        scope->AddChain(decl);
     else
-        scope->Add(sym);
+        scope->Add(decl);
 }
+
+} // namespace cc
+} // namespace sp

@@ -1,29 +1,8 @@
 // vim: set sts=2 ts=8 sw=2 tw=99 et:
-// =============================================================================
-// SourcePawn
-// Copyright (C) 2004-2008 AlliedModders LLC.  All rights reserved.
-// =============================================================================
 //
-// This program is free software; you can redistribute it and/or modify it under
-// the terms of the GNU General Public License, version 3.0, as published by the
-// Free Software Foundation.
+// SPDX-License-Identifier: BSD-3-Clause
 //
-// This program is distributed in the hope that it will be useful, but WITHOUT
-// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
-// FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
-// details.
-//
-// You should have received a copy of the GNU General Public License along with
-// this program.  If not, see <http://www.gnu.org/licenses/>.
-//
-// As a special exception, AlliedModders LLC gives you permission to link the
-// code of this program (as well as its derivative works) to "Half-Life 2," the
-// "Source Engine," the "SourcePawn JIT," and any Game MODs that run on software
-// by the Valve Corporation.  You must obey the GNU General Public License in
-// all respects for all other code used.  Additionally, AlliedModders LLC grants
-// this exception to all derivative works.  AlliedModders LLC defines further
-// exceptions, found in LICENSE.txt (as of this writing, version JULY-31-2007),
-// or <http://www.sourcemod.net/license.php>.
+// Copyright (c) 2004-2026 AlliedModders LLC
 
 #ifndef _INCLUDE_SPFILE_HEADERS_H
 #define _INCLUDE_SPFILE_HEADERS_H
@@ -40,22 +19,22 @@ struct SmxConsts {
     // File format verison number.
     // 0x0101 - SourcePawn 1.0; initial version used by SourceMod 1.0.
     // 0x0102 - SourcePawn 1.1; used by SourceMod 1.1+.
-    // 0x0200 - Used by spcomp2.
+    // 0x0200 - SourcePawn 2.0.
     //
     // The major version bits (8-15) indicate a product number. Consumers should
     // reject any version for a different product.
     //
     // The minor version bits (0-7) indicate a compatibility revision. Any minor
     // version higher than the current version should be rejected.
-    static const uint16_t SP1_VERSION_1_0 = 0x0101;
-    static const uint16_t SP1_VERSION_1_1 = 0x0102;
-    static const uint16_t SP1_VERSION_1_7 = 0x0107;
-    static const uint16_t SP1_VERSION_MIN = SP1_VERSION_1_0;
-    static const uint16_t SP1_VERSION_MAX = SP1_VERSION_1_7;
-    static const uint16_t SP2_VERSION_MIN = 0x0200;
-    static const uint16_t SP2_VERSION_MAX = 0x0200;
+    static const uint16_t SP_VERSION_1_0 = 0x0101;
+    static const uint16_t SP_VERSION_1_1 = 0x0102;
+    static const uint16_t SP_VERSION_1_7 = 0x0107;
+    static const uint16_t SP_VERSION_1_13 = 0x0113;
+    static const uint16_t SP_VERSION_2 = 0x0200;
+    static const uint16_t SP_VERSION_MIN = SP_VERSION_1_0;
+    static const uint16_t SP_VERSION_MAX = SP_VERSION_2;
 
-    // Compression types.
+    // Compression types. Must be 0 for SP_VERSION_2.
     static const uint8_t FILE_COMPRESSION_NONE = 0;
     static const uint8_t FILE_COMPRESSION_GZ = 1;
 
@@ -64,10 +43,12 @@ struct SmxConsts {
     // Version 11: Not used; no changes.
     // Version 12: PROC/RETN semantic changes.
     // Version 13: Feature flags in code headers.
+    // Version 14: The stack and locals are now typed.
     static const uint8_t CODE_VERSION_MINIMUM = 9;
     static const uint8_t CODE_VERSION_SM_LEGACY = 10;
     static const uint8_t CODE_VERSION_FEATURE_MASK = 13;
-    static const uint8_t CODE_VERSION_CURRENT = CODE_VERSION_FEATURE_MASK;
+    static const uint8_t CODE_VERSION_TYPED_STACK = 14;
+    static const uint8_t CODE_VERSION_CURRENT = CODE_VERSION_TYPED_STACK;
     static const uint8_t CODE_VERSION_ALWAYS_REJECT = 0x7f;
 
     static const uint32_t kCodeFeatureDeprecated0 = (1 << 0);
@@ -78,6 +59,12 @@ struct SmxConsts {
 
     // This feature adds the HEAP_SAVE and HEAP_RESTORE opcodes.
     static const uint32_t kCodeFeatureHeapScopes = (1 << 2);
+
+    // This feature indicates that INVALID_FUNCTION is null (0) instead of -1.
+    static const uint32_t kCodeFeatureNullFunctions = (1 << 3);
+
+    // This feature indicates support for int64 and float ops.
+    static const uint32_t kCodeFeatureTypedOps = (1 << 4);
 };
 
 // These structures are byte-packed.

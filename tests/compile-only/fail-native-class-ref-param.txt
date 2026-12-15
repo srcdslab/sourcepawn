@@ -1,0 +1,1 @@
+(7) : error 494: cannot create a reference to type 'Box'

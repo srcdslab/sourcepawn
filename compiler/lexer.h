@@ -1,50 +1,45 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
 //
-//  Copyright (c) ITB CompuPhase, 1997-2006
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
+// Copyright (c) 2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2006
 //
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
 #pragma once
 
+#include <filesystem>
+#include <optional>
+
+#include <amtl/am-deque.h>
 #include <amtl/am-hashtable.h>
 #include <amtl/am-string.h>
 #include <amtl/am-vector.h>
-#include <shared/string-pool.h>
+#include <amtl/am-inlinelist.h>
+#include <utils/string-pool.h>
 
 #include "compile-options.h"
 #include "sc.h"
 #include "source-location.h"
 #include "source-manager.h"
+#include "tokens.h"
+
+namespace sp {
+namespace cc {
 
 class CompileContext;
 class Type;
 
-struct token_pos_t {
-    int file = 0;
-    int line = 0;
-    int col = 0;
-};
-
 struct full_token_t {
     int id = 0;
-    int value = 0;
-    std::string data;
-    sp::Atom* atom = nullptr;
+    union {
+        Atom* atom = nullptr;
+        int numeric_value; // Set on tRATIONAL, tNUMBER, and tCHAR_LITERAL.
+    };
+    int value();
     token_pos_t start;
-    token_pos_t end;
+    const std::string& data() const {
+        return atom->str();
+    }
 };
 
 #define MAX_TOKEN_DEPTH 4
@@ -63,160 +58,10 @@ struct token_buffer_t {
     full_token_t tokens[MAX_TOKEN_DEPTH];
 };
 
-/*  Tokens recognized by lex()
- *  Some of these constants are assigned as well to the variable "lastst" (see SC1.C)
- */
-enum TokenKind {
-    /* value of first multi-character operator */
-    tFIRST = 256,
-    /* multi-character operators */
-    taMULT = tFIRST, /* *= */
-    taDIV,           /* /= */
-    taMOD,           /* %= */
-    taADD,           /* += */
-    taSUB,           /* -= */
-    taSHL,           /* <<= */
-    taSHRU,          /* >>>= */
-    taSHR,           /* >>= */
-    taAND,           /* &= */
-    taXOR,           /* ^= */
-    taOR,            /* |= */
-    tlOR,            /* || */
-    tlAND,           /* && */
-    tlEQ,            /* == */
-    tlNE,            /* != */
-    tlLE,            /* <= */
-    tlGE,            /* >= */
-    tSHL,            /* << */
-    tSHRU,           /* >>> */
-    tSHR,            /* >> */
-    tINC,            /* ++ */
-    tDEC,            /* -- */
-    tELLIPS,         /* ... */
-    tDBLDOT,         /* .. */
-    tDBLCOLON,       /* :: */
-    /* value of last multi-character operator */
-    tMIDDLE = tDBLCOLON,
-    /* reserved words (statements) */
-    tACQUIRE,
-    tAS,
-    tASSERT,
-    tBREAK,
-    tBUILTIN,
-    tCATCH,
-    tCASE,
-    tCAST_TO,
-    tCHAR,
-    tCONST,
-    tCONTINUE,
-    tDECL,
-    tDEFAULT,
-    tDEFINED,
-    tDELETE,
-    tDO,
-    tDOUBLE,
-    tELSE,
-    tENUM,
-    tEXIT,
-    tEXPLICIT,
-    tFALSE,
-    tFINALLY,
-    tFOR,
-    tFOREACH,
-    tFORWARD,
-    tFUNCENUM,
-    tFUNCTAG,
-    tFUNCTION,
-    tGOTO,
-    tIF,
-    tIMPLICIT,
-    tIMPORT,
-    tIN,
-    tINT,
-    tINT8,
-    tINT16,
-    tINT32,
-    tINT64,
-    tINTERFACE,
-    tINTN,
-    tLET,
-    tMETHODMAP,
-    tNAMESPACE,
-    tNATIVE,
-    tNEW,
-    tNULL,
-    tNULLABLE,
-    tOBJECT,
-    tOPERATOR,
-    tPACKAGE,
-    tPRIVATE,
-    tPROTECTED,
-    tPUBLIC,
-    tREADONLY,
-    tRETURN,
-    tSEALED,
-    tSIZEOF,
-    tSTATIC,
-    tSTATIC_ASSERT,
-    tSTOCK,
-    tSTRUCT,
-    tSWITCH,
-    tTHIS,
-    tTHROW,
-    tTRUE,
-    tTRY,
-    tTYPEDEF,
-    tTYPEOF,
-    tTYPESET,
-    tUINT8,
-    tUINT16,
-    tUINT32,
-    tUINT64,
-    tUINTN,
-    tUNION,
-    tUSING,
-    tVAR,
-    tVARIANT,
-    tVIEW_AS,
-    tVIRTUAL,
-    tVOID,
-    tVOLATILE,
-    tWHILE,
-    tWITH,
-    /* compiler directives */
-    tpASSERT, /* #assert */
-    tpDEFINE,
-    tpELSE,   /* #else */
-    tpELSEIF, /* #elseif */
-    tpENDIF,
-    tpENDINPUT,
-    tpENDSCRPT,
-    tpERROR,
-    tpWARNING,
-    tpIF, /* #if */
-    tINCLUDE,
-    tpLINE,
-    tpPRAGMA,
-    tpTRYINCLUDE,
-    tpUNDEF,
-    tLAST = tpUNDEF, /* value of last multi-character match-able token */
-    /* semicolon is a special case, because it can be optional */
-    tTERM,    /* semicolon or newline */
-    tENDEXPR, /* forced end of expression */
-    /* other recognized tokens */
-    tNUMBER,   /* integer number */
-    tRATIONAL, /* rational number */
-    tSYMBOL,
-    tLABEL,
-    tSTRING,
-    tCHAR_LITERAL,
-    tSYN_PRAGMA_UNUSED,
-    tSYN_INCLUDE_PATH,
-    tEOL,            /* newline, only returned by peek_new_line() */
-    tNEWDECL,        /* for declloc() */
-    tENTERED_MACRO,  /* internal lexer command */
-    tLAST_TOKEN_ID
-};
+inline int full_token_t::value() {
+    assert(id == tRATIONAL || id == tNUMBER || id == tCHAR_LITERAL);
+    return numeric_value;
+}
 
 static inline bool
 IsChainedOp(int token)
@@ -257,6 +102,7 @@ IsAssignOp(int token)
 void litadd_str(const char* str, size_t len, std::vector<cell>* out);
 int alphanum(char c);
 int ishex(char c);
+std::optional<int64_t> ParseInt64(const char* str);
 int isoctal(char c);
 int getlabel(void);
 std::string get_token_string(int tok_id);
@@ -278,6 +124,10 @@ class Lexer
 
   public:
     Lexer(CompileContext& cc);
+    ~Lexer();
+
+    void AddFile(std::shared_ptr<SourceFile> sf);
+    void PlungeFile(std::shared_ptr<SourceFile> sf);
 
     int lex();
     int lex_same_line();
@@ -286,22 +136,22 @@ class Lexer
     bool peek(int id);
     bool match(int token);
     bool need(int token);
-    bool matchsymbol(sp::Atom** atom);
-    bool needsymbol(sp::Atom** atom);
+    bool matchsymbol(Atom** atom);
+    bool needsymbol(Atom** atom);
     int require_newline(TerminatorPolicy policy);
     int peek_same_line();
     void lexpush();
     void lexclr(int clreol);
 
-    void Init(std::shared_ptr<SourceFile> sf);
+    void Init();
     void Start();
-    bool PlungeFile(const char* name, int try_currentpath, int try_includepaths);
-    std::shared_ptr<SourceFile> OpenFile(const std::string& name);
+    bool PlungeFile(const token_pos_t& from, const std::string& name, int try_currentpath,
+                    int try_includepaths);
+    std::shared_ptr<SourceFile> OpenFile(const token_pos_t& from, const std::string& name);
     bool NeedSemicolon();
-    void AddMacro(const char* pattern, const char* subst);
     void LexStringContinuation();
     void LexDefinedKeyword();
-    bool HasMacro(sp::Atom* atom);
+    bool HasMacro(Atom* atom);
 
     full_token_t lex_tok() {
         lex();
@@ -314,10 +164,9 @@ class Lexer
     const token_pos_t& pos() { return current_token()->start; }
     std::string& deprecate() { return deprecate_; }
     bool& allow_tags() { return allow_tags_; }
-    int& require_newdecls() { return state_.require_newdecls; }
-    int& stmtindent() { return stmtindent_; }
-    bool& indent_nowarn() { return indent_nowarn_; }
-    bool freading() const { return freading_; }
+    bool& require_newdecls() { return state_.require_newdecls; }
+    bool& need_semicolon() { return state_.need_semicolon; }
+    bool freading() const;
     int fcurrent() const { return state_.inpf->sources_index(); }
     unsigned fline() const { return state_.fline; }
     SourceFile* inpf() const { return state_.inpf.get(); }
@@ -336,17 +185,18 @@ class Lexer
     int LexNewToken();
     void LexIntoToken(full_token_t* tok);
     void LexSymbolOrKeyword(full_token_t* tok);
-    int LexKeywordImpl(sp::Atom* atom);
-    bool LexKeyword(full_token_t* tok, sp::Atom* atom);
+    int LexKeywordImpl(Atom* atom);
+    bool LexKeyword(full_token_t* tok, Atom* atom);
     void LexStringLiteral(full_token_t* tok, int flags);
-    void LexSymbol(full_token_t* tok, sp::Atom* atom);
+    void LexSymbol(full_token_t* tok, Atom* atom);
     bool MaybeHandleLineContinuation();
-    bool PlungeQualifiedFile(const char* name);
-    full_token_t* PushSynthesizedToken(TokenKind kind, int col);
+    bool PlungeQualifiedFile(const token_pos_t& from, const std::string& name);
+    full_token_t* PushSynthesizedToken(TokenKind kind, const token_pos_t& pos);
     void SynthesizeIncludePathToken();
-    void SetFileDefines(std::string file);
-    void EnterFile(std::shared_ptr<SourceFile>&& fp);
+    void SetFileDefines(const std::shared_ptr<SourceFile> file);
+    void EnterFile(std::shared_ptr<SourceFile>&& fp, const token_pos_t& from);
     void FillTokenPos(token_pos_t* pos);
+    token_pos_t GetTokenPos();
     void SkipLineWhitespace();
     std::string SkimUntilEndOfLine(tr::vector<size_t>* macro_args = nullptr);
     std::string SkimMacroArgument();
@@ -354,19 +204,24 @@ class Lexer
     void NeedTokenError(int expected, int got);
     void SkipUtf8Bom();
     void PushLexerState();
+    bool IsSameSourceFile(const token_pos_t& a, const token_pos_t& b);
 
     full_token_t* advance_token_ptr();
     full_token_t* next_token();
     void lexpop();
-    int preproc_expr(cell* val, int* tag);
+    int preproc_expr(cell* val, Type** type);
     void substallpatterns(unsigned char* line, int buffersize);
     bool substpattern(unsigned char* line, size_t buffersize, const char* pattern,
                       const char* substitution, int& patternLen, int& substLen);
     bool lex_number(full_token_t* tok);
-    void lex_float(full_token_t* tok, cell whole);
+    void lex_float(full_token_t* tok, double whole);
     cell litchar(int flags, bool* is_codepoint = nullptr);
+    void multilinestring(std::string* data);
+    bool multilinestring_get_indent(std::string& indent, const unsigned char*& end, int quote_count);
+    void multilinestring_multi(std::string* data, int quote_count);
+    void multilinestring_single(std::string* data, int quote_count);
     void packedstring(full_token_t* tok, char term);
-    void packedstring_char(full_token_t* tok);
+    void packedstring_char(std::string* data);
 
     bool IsSkipping() const {
         return skiplevel_ > 0 && (ifstack_[skiplevel_ - 1] & SKIPMODE) == SKIPMODE;
@@ -381,7 +236,9 @@ class Lexer
         return false;
     }
     char advance() {
-        assert(state_.pos < state_.end);
+        assert(state_.pos <= state_.end);
+        if (state_.pos == state_.end)
+            return '\0';
         return *state_.pos++;
     }
     char peek() const {
@@ -413,15 +270,17 @@ class Lexer
 
   private:
     struct MacroEntry {
-        sp::Atom* pattern;
+        Atom* pattern = nullptr;
         ke::Maybe<tr::vector<int>> args;
         tr::vector<size_t> arg_positions;
-        std::string substitute;
+        Atom* substitute = nullptr;
         std::string documentation;
+        token_pos_t pos;
         bool deprecated;
     };
-    std::shared_ptr<MacroEntry> FindMacro(sp::Atom* atom);
-    bool DeleteMacro(sp::Atom* atom);
+    std::shared_ptr<MacroEntry> FindMacro(Atom* atom);
+    void AddMacro(const char* pattern, const char* subst);
+    bool DeleteMacro(Atom* atom);
     bool EnterMacro(std::shared_ptr<MacroEntry> macro);
     bool IsInMacro() const { return state_.macro != nullptr; }
     std::string PerformMacroSubstitution(MacroEntry* macro,
@@ -429,15 +288,12 @@ class Lexer
 
   private:
     CompileContext& cc_;
-    tr::unordered_map<sp::Atom*, int> keywords_;
+    tr::unordered_map<Atom*, int> keywords_;
     std::vector<char> ifstack_;
     size_t iflevel_;             /* nesting level if #if/#else/#endif */
     size_t skiplevel_; /* level at which we started skipping (including nested #if .. #endif) */
     std::string deprecate_;
-    bool lexnewline_ = false;
     bool allow_tags_ = true;
-    int stmtindent_ = 0;
-    bool indent_nowarn_ = false;
     bool freading_ = false;
     int ctrlchar_ = CTRL_CHAR;
     unsigned int tokens_on_line_ = 0;
@@ -445,14 +301,14 @@ class Lexer
     bool allow_substitutions_ = true;
     bool allow_end_of_file_ = true;
     bool allow_keywords_ = true;
-    sp::Atom* defined_atom_ = nullptr;
-    sp::Atom* line_atom_ = nullptr;
+    Atom* defined_atom_ = nullptr;
+    Atom* line_atom_ = nullptr;
 
     token_buffer_t normal_buffer_;;
     token_buffer_t preproc_buffer_;
     token_buffer_t* token_buffer_;
 
-    tr::unordered_map<sp::Atom*, std::shared_ptr<MacroEntry>> macros_;
+    tr::unordered_map<Atom*, std::shared_ptr<MacroEntry>> macros_;
     std::unordered_set<MacroEntry*> macros_in_use_;
 
     struct LexerState {
@@ -463,14 +319,14 @@ class Lexer
         LexerState& operator =(LexerState&&) = default;
 
         std::shared_ptr<SourceFile> inpf;
-        LREntry inpf_loc;
+        LocationRange loc_range;
         // Visual line in the file.
         int fline = 0;
         // Line # for token processing.
         int tokline = 0;
         bool need_semicolon = false;
         bool is_line_start = false;
-        int require_newdecls = 0;
+        bool require_newdecls = false;
         size_t entry_preproc_if_stack_size = 0;
         const unsigned char* start = nullptr;
         const unsigned char* end = nullptr;
@@ -481,9 +337,14 @@ class Lexer
 
         // Macro specific.
         std::shared_ptr<MacroEntry> macro;
-        std::string pattern;
     };
 
     LexerState state_;
+    std::deque<std::shared_ptr<SourceFile>> file_queue_;
     tr::vector<LexerState> prev_state_;
 };
+
+std::string StringizePath(const std::filesystem::path& in_path);
+
+} // namespace cc
+} // namespace sp

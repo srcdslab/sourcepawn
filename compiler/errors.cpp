@@ -1,27 +1,10 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
-/*  Pawn compiler - Error message system
- *  In fact a very simple system, using only 'panic mode'.
- *
- *  Copyright (c) ITB CompuPhase, 1997-2006
- *
- *  This software is provided "as-is", without any express or implied warranty.
- *  In no event will the authors be held liable for any damages arising from
- *  the use of this software.
- *
- *  Permission is granted to anyone to use this software for any purpose,
- *  including commercial applications, and to alter it and redistribute it
- *  freely, subject to the following restrictions:
- *
- *  1.  The origin of this software must not be misrepresented; you must not
- *      claim that you wrote the original software. If you use this software in
- *      a product, an acknowledgment in the product documentation would be
- *      appreciated but is not required.
- *  2.  Altered source versions must be plainly marked as such, and must not be
- *      misrepresented as being the original software.
- *  3.  This notice may not be removed or altered from any source distribution.
- *
- *  Version: $Id$
- */
+//
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Copyright (c) 2023-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2006
+//
 #include <assert.h>
 #ifdef _WIN32
 #    include <io.h>
@@ -41,10 +24,10 @@
 #include "compile-context.h"
 #include "compile-options.h"
 #include "errors.h"
+#include "ir-node.h"
 #include "lexer.h"
 #include "parse-node.h"
 #include "sc.h"
-#include "scvars.h"
 #include "symbols.h"
 #include "types.h"
 
@@ -59,7 +42,8 @@
 #    pragma warning(pop)
 #endif
 
-void report_error(ErrorReport&& report);
+namespace sp {
+namespace cc {
 
 AutoErrorPos::AutoErrorPos(const token_pos_t& pos)
   : reports_(CompileContext::get().reports()),
@@ -120,39 +104,6 @@ GetMessageForNumber(int number)
     return errmsg_ex[number - 400];
 }
 
-/*  error
- *
- *  Outputs an error message (note: msg is passed optionally).
- *  If an error is found, the variable "errflag" is set and subsequent
- *  errors are ignored until lex() finds a semicolumn or a keyword
- *  (lex() resets "errflag" in that case).
- *
- *  Global references: inpfname   (reffered to only)
- *                     fline      (reffered to only)
- *                     fcurrent   (reffered to only)
- *                     errflag    (altered)
- */
-int
-error(int number, ...)
-{
-    auto& cc = CompileContext::get();
-    if (auto pos_override = cc.reports()->pos_override()) {
-        va_list ap;
-        va_start(ap, number);
-        error_va(pos_override->pos(), number, ap);
-        va_end(ap);
-        return 0;
-    }
-
-    va_list ap;
-    va_start(ap, number);
-    ErrorReport report = ErrorReport::infer_va(number, ap);
-    va_end(ap);
-
-    report_error(std::move(report));
-    return 0;
-}
-
 MessageBuilder::MessageBuilder(int number)
   : number_(number)
 {
@@ -161,14 +112,6 @@ MessageBuilder::MessageBuilder(int number)
         where_ = pos_override->pos();
     else
         where_ = CompileContext::get().lexer()->pos();
-}
-
-MessageBuilder::MessageBuilder(symbol* sym, int number)
-  : number_(number)
-{
-    where_.file = sym->fnumber;
-    where_.line = sym->lnumber;
-    where_.col = 0;
 }
 
 MessageBuilder::MessageBuilder(MessageBuilder&& other)
@@ -184,6 +127,10 @@ MessageBuilder::MessageBuilder(ParseNode* node, int number)
 {
     where_ = node->pos();
     number_ = number;
+}
+
+MessageBuilder report(ir::Value* node, int number) {
+    return MessageBuilder(node->pn(), number);
 }
 
 MessageBuilder&
@@ -205,20 +152,23 @@ MessageBuilder::~MessageBuilder()
     auto& cc = CompileContext::get();
 
     ErrorReport report;
+    report.loc = where_;
     report.number = number_;
-    report.fileno = where_.file;
-    report.lineno = std::max(where_.line, 1);
-    if (report.fileno < 0)
-        report.fileno = cc.lexer()->fcurrent();
-    if (report.fileno < cc.sources()->opened_files().size())
-        report.filename = cc.sources()->opened_files().at(report.fileno)->name();
+    if (where_.valid())
+        report.fileno = cc.sources()->GetSourceFileIndex(where_);
     else
-        report.filename = cc.options()->source_files[0];
+        report.fileno = 0;
+
+    if (report.fileno < cc.sources()->opened_files().size())
+        report.file = cc.sources()->opened_files().at(report.fileno);
+    else if (!cc.sources()->opened_files().empty())
+        report.file = cc.sources()->opened_files().at(0);
+    report.lineno = cc.sources()->GetLineAndCol(where_, &report.col);
     report.type = DeduceErrorType(number_);
 
     std::ostringstream out;
-    if (!report.filename.empty())
-        out << report.filename << "(" << report.lineno << ") : ";
+    if (report.file)
+        out << report.file->name() << "(" << report.lineno << ") : ";
     out << GetErrorTypePrefix(report.type)
         << " " << ke::StringPrintf("%03d", report.number) << ": ";
 
@@ -237,95 +187,16 @@ MessageBuilder::~MessageBuilder()
     }
 
     report.message = out.str();
-    report_error(std::move(report));
-}
 
-int
-error(const token_pos_t& where, int number, ...)
-{
-    va_list ap;
-    va_start(ap, number);
-    ErrorReport report = ErrorReport::create_va(number, where.file, where.line, ap);
-    va_end(ap);
-
-    report.lineno = where.line;
-    report_error(std::move(report));
-    return 0;
-}
-
-int
-error_va(const token_pos_t& where, int number, va_list ap)
-{
-    ErrorReport report = ErrorReport::create_va(number, where.file, where.line, ap);
-
-    report.lineno = where.line;
-    report_error(std::move(report));
-    return 0;
-}
-
-int
-error(symbol* sym, int number, ...)
-{
-    va_list ap;
-    va_start(ap, number);
-    ErrorReport report = ErrorReport::create_va(number, sym->fnumber, sym->lnumber, ap);
-    va_end(ap);
-
-    report_error(std::move(report));
-    return 0;
-}
-
-ErrorReport
-ErrorReport::create_va(int number, int fileno, int lineno, va_list ap)
-{
-    auto& cc = CompileContext::get();
-
-    ErrorReport report;
-    report.number = number;
-    report.fileno = fileno;
-    report.lineno = std::max(lineno, 1);
-    if (report.fileno < 0)
-        report.fileno = cc.lexer()->fcurrent();
-    if (report.fileno < cc.sources()->opened_files().size())
-        report.filename = cc.sources()->opened_files().at(report.fileno)->name();
-    else
-        report.filename = cc.options()->source_files[0];
-    report.type = DeduceErrorType(number);
-
-    const char* prefix = GetErrorTypePrefix(report.type);
-    const char* format = GetMessageForNumber(report.number);
-
-    char msg[1024];
-    ke::SafeVsprintf(msg, sizeof(msg), format, ap);
-
-    char base[1024];
-    ke::SafeSprintf(base, sizeof(base), "%s(%d) : %s %03d: ", report.filename.c_str(),
-                    report.lineno, prefix, report.number);
-
-    char full[2048];
-    ke::SafeSprintf(full, sizeof(full), "%s%s", base, msg);
-    report.message = full;
-
-    return report;
-}
-
-ErrorReport
-ErrorReport::infer_va(int number, va_list ap)
-{
-    auto& cc = CompileContext::get();
-    return create_va(number, -1, cc.lexer()->fline(), ap);
-}
-
-void
-report_error(ErrorReport&& report)
-{
-    auto& cc = CompileContext::get();
     cc.reports()->ReportError(std::move(report));
 }
 
-void
-ReportManager::ReportError(ErrorReport&& report)
-{
+void ReportManager::ReportError(ErrorReport&& report) {
+    if (!defers_.empty()) {
+        defers_.back()->AddDeferred(std::move(report));
+        return;
+    }
+
     /* errflag is reset on each semicolon.
      * In a two-pass compiler, an error should not be reported twice. Therefore
      * the error reporting is enabled only in the second pass (and only when
@@ -359,8 +230,11 @@ ReportManager::ReportError(ErrorReport&& report)
         cc_.set_must_abort();
 
     // Count messages per line, reset if not the same line.
-    if (lastline_ != error_list_.back().lineno || error_list_.back().fileno != lastfile_)
+    if (lastline_ != static_cast<int>(error_list_.back().lineno) ||
+        static_cast<int>(error_list_.back().fileno) != lastfile_)
+    {
         errors_on_line_ = 0;
+    }
 
     lastline_ = error_list_.back().lineno;
     lastfile_ = error_list_.back().fileno;
@@ -371,9 +245,43 @@ ReportManager::ReportError(ErrorReport&& report)
         cc_.set_must_abort();
 }
 
-void
-ReportManager::DumpErrorReport(bool clear)
-{
+void DumpDiagnostic(FILE* fp, const ErrorReport& report) {
+    auto line = report.file->GetLine(report.lineno);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+        line.pop_back();
+
+    // Replace \t with eight spaces since terminals do weird stuff with tabs.
+    static constexpr char kPrintedTab[] = "        ";
+
+    std::string printed_line;
+    for (size_t i = 0; i < line.size(); i++) {
+        if (line[i] == '\t')
+            printed_line += kPrintedTab;
+        else
+            printed_line += line[i];
+    }
+
+    fprintf(fp, "%6u | %s\n", report.lineno, printed_line.c_str());
+
+    // This should pass, but doesn't.
+    // Fails in tests/compile-only/fail-empty-preproc-expr.sp and :TODO: to
+    // investigate why.
+    // assert(report.col <= line.size());
+
+    uint32_t num_dashes = 9;
+    for (size_t i = 1; i <= std::min((size_t)report.col - 1, line.size()); i++) {
+        if (line[i - 1] == '\t')
+            num_dashes += 8;
+        else
+            num_dashes += 1;
+    }
+
+    for (uint32_t i = 0; i < num_dashes; i++)
+        fprintf(fp, "-");
+    fprintf(fp, "^\n");
+}
+
+void ReportManager::DumpErrorReport(bool clear) {
     FILE* stdfp = cc_.options()->use_stderr ? stderr : stdout;
 
     FILE* fp = nullptr;
@@ -389,8 +297,15 @@ ReportManager::DumpErrorReport(bool clear)
         return a.fileno > b.fileno;
     });
 
-    for (const auto& report : error_list_)
+    for (const auto& report : error_list_) {
+        if (report.type == ErrorType::Suppressed)
+            continue;
         fprintf(fp, "%s", report.message.c_str());
+        if (report.loc.valid())
+            DumpDiagnostic(fp, report);
+        if (&report != &error_list_.back())
+            fprintf(fp, "\n");
+    }
     fflush(fp);
 
     if (fp != stdfp)
@@ -410,9 +325,7 @@ ReportManager::DumpErrorReport(bool clear)
  *  o  1 for enable
  *  o  2 for toggle
  */
-void
-ReportManager::EnableWarning(int number, int enable)
-{
+void ReportManager::EnableWarning(int number, int enable) {
     switch (enable) {
         case 0:
             warn_disable_.emplace(number);
@@ -440,10 +353,60 @@ void break_on_error(int number)
 }
 #endif
 
+static std::string ToString(QualType type);
+static std::string ToString(Type* type);
+
+static std::string ToString(Type* type) {
+    if (!type)
+        return "unknown";
+    if (auto sig = type->as<FunctionType>()) {
+        std::string str = "function ";
+        str += ToString(sig->return_type());
+        str += "(";
+        for (unsigned int i = 0; i < sig->nargs(); i++) {
+            if (i > 0)
+                str += ", ";
+            str += ToString(sig->arg_type(i));
+        }
+        if (sig->variadic()) {
+            if (sig->nargs() > 0)
+                str += ", ";
+            str += "...";
+        }
+        str += ")";
+        return str;
+    }
+    if (type->isFunction()) {
+        if (auto func = type->asFunction()) {
+            if (!func->anonymous)
+                return func->name->chars();
+            if (func->entries.size() == 1)
+                return ToString(func->entries[0]);
+        }
+        return type->kindName();
+    }
+    return type->prettyName();
+}
+
+static std::string ToString(QualType type) {
+    std::string str;
+    if (type.is_const())
+        str += "const ";
+    str += ToString(*type);
+    return str;
+}
+
 MessageBuilder&
 MessageBuilder::operator <<(Type* type)
 {
-    args_.emplace_back(type->prettyName());
+    args_.emplace_back(ToString(type));
+    return *this;
+}
+
+MessageBuilder&
+MessageBuilder::operator <<(QualType type)
+{
+    args_.emplace_back(ToString(type));
     return *this;
 }
 
@@ -452,9 +415,7 @@ ReportManager::ReportManager(CompileContext& cc)
 {
 }
 
-unsigned int
-ReportManager::NumErrorMessages() const
-{
+unsigned int ReportManager::NumErrorMessages() const {
     unsigned int total = 0;
     for (const auto& report : error_list_) {
         if (report.type == ErrorType::Error)
@@ -463,9 +424,7 @@ ReportManager::NumErrorMessages() const
     return total;
 }
 
-unsigned int
-ReportManager::NumWarnMessages() const
-{
+unsigned int ReportManager::NumWarnMessages() const {
     unsigned int total = 0;
     for (const auto& report : error_list_) {
         if (report.type == ErrorType::Warning)
@@ -474,10 +433,18 @@ ReportManager::NumWarnMessages() const
     return total;
 }
 
-bool
-ReportManager::IsWarningDisabled(int number)
-{
+bool ReportManager::IsWarningDisabled(int number) {
     return warn_disable_.count(number) > 0;
+}
+
+void ReportManager::PushAutoDefer(AutoDeferReports* defer) {
+    defers_.emplace_back(defer);
+}
+
+void ReportManager::PopAutoDefer(AutoDeferReports* defer) {
+    assert(!defers_.empty());
+    assert(defers_.back() == defer);
+    defers_.pop_back();
 }
 
 AutoCountErrors::AutoCountErrors()
@@ -486,14 +453,44 @@ AutoCountErrors::AutoCountErrors()
 {
 }
 
-void
-AutoCountErrors::Reset()
-{
+void AutoCountErrors::Reset() {
     old_errors_ = reports_->total_errors();
 }
 
-bool
-AutoCountErrors::ok() const
-{
+bool AutoCountErrors::ok() const {
     return old_errors_ == reports_->total_errors();
 }
+
+AutoDeferReports::AutoDeferReports(CompileContext& cc)
+  : reports_(cc.reports())
+{
+    reports_->PushAutoDefer(this);
+}
+
+AutoDeferReports::~AutoDeferReports() {
+    if (reports_)
+        reports_->PopAutoDefer(this);
+}
+
+void AutoDeferReports::Report() {
+    if (!reports_)
+        return;
+
+    reports_->PopAutoDefer(this);
+
+    for (auto&& report : deferred_)
+        reports_->ReportError(std::move(report));
+    deferred_.clear();
+    reports_ = nullptr;
+}
+
+void AutoDeferReports::AddDeferred(ErrorReport&& report) {
+    if (report.type == ErrorType::Error)
+        has_errors_ = true;
+    else
+        has_warnings_ = true;
+    deferred_.emplace_back(std::move(report));
+}
+
+} // namespace cc
+} // namespace sp

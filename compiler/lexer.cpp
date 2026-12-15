@@ -1,35 +1,21 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
-/*  Pawn compiler - File input, preprocessing and lexical analysis functions
- *
- *  Copyright (c) ITB CompuPhase, 1997-2006
- *
- *  This software is provided "as-is", without any express or implied warranty.
- *  In no event will the authors be held liable for any damages arising from
- *  the use of this software.
- *
- *  Permission is granted to anyone to use this software for any purpose,
- *  including commercial applications, and to alter it and redistribute it
- *  freely, subject to the following restrictions:
- *
- *  1.  The origin of this software must not be misrepresented; you must not
- *      claim that you wrote the original software. If you use this software in
- *      a product, an acknowledgment in the product documentation would be
- *      appreciated but is not required.
- *  2.  Altered source versions must be plainly marked as such, and must not be
- *      misrepresented as being the original software.
- *  3.  This notice may not be removed or altered from any source distribution.
- *
- *  Version: $Id$
- */
+//
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Copyright (c) 2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2006
+//
 #include <assert.h>
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <string>
 
+#include <filesystem>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
@@ -41,6 +27,7 @@
 #    include <direct.h>
 #endif
 
+#include <amtl/am-bits.h>
 #include <amtl/am-hashmap.h>
 #include <amtl/am-platform.h>
 #include <amtl/am-raii.h>
@@ -54,14 +41,15 @@
 #include "parser.h"
 #include "sc.h"
 #include "sci18n.h"
-#include "sctracker.h"
-#include "scvars.h"
 #include "semantics.h"
 #include "source-manager.h"
 #include "symbols.h"
 #include "types.h"
 
-using namespace sp;
+namespace sp {
+namespace cc {
+
+namespace fs = std::filesystem;
 
 // Flags for litchar().
 //
@@ -71,30 +59,44 @@ static constexpr int kLitcharUtf8 = 0x1;
 // Do not error, because the characters are being ignored.
 static constexpr int kLitcharSkipping = 0x2;
 
-bool
-Lexer::PlungeQualifiedFile(const char* name)
-{
-    auto fp = OpenFile(name);
+bool Lexer::PlungeQualifiedFile(const token_pos_t& from, const std::string& name) {
+    auto fp = OpenFile(from, name);
     if (!fp)
         return false;
-    assert(!IsSkipping());
-    assert(skiplevel_ == ifstack_.size()); /* these two are always the same when "parsing" */
-    state_.entry_preproc_if_stack_size = ifstack_.size();
-    PushLexerState();
-    EnterFile(std::move(fp));
+    if (fp->included())
+        return true;
+
+    PlungeFile(fp);
     return true;
 }
 
-std::shared_ptr<SourceFile> Lexer::OpenFile(const std::string& name) {
+void Lexer::PlungeFile(std::shared_ptr<SourceFile> fp) {
+    assert(!IsSkipping());
+    assert(skiplevel_ == ifstack_.size()); /* these two are always the same when "parsing" */
+
+    // Save any lookahead tokens.
+    state_.token_buffer = token_buffer_;
+    while (token_buffer_->depth > 0) {
+        lexpop();
+        state_.saved_tokens.emplace_back(std::move(*current_token()));
+    }
+
+    auto pos = current_token()->start;
+    state_.entry_preproc_if_stack_size = ifstack_.size();
+    PushLexerState();
+    EnterFile(std::move(fp), pos);
+}
+
+std::shared_ptr<SourceFile> Lexer::OpenFile(const token_pos_t& from, const std::string& name) {
     AutoCountErrors detect_errors;
 
-    if (auto sf = cc_.sources()->Open(name, pos()))
+    if (auto sf = cc_.sources()->Open(from, name))
         return sf;
 
     static const std::vector<std::string> extensions = {".inc", ".p", ".pawn"};
     for (const auto& extension : extensions) {
         auto alt_name = name + extension;
-        if (auto sf = cc_.sources()->Open(alt_name, pos()))
+        if (auto sf = cc_.sources()->Open(from, alt_name))
             return sf;
         if (!detect_errors.ok())
             return nullptr;
@@ -103,87 +105,58 @@ std::shared_ptr<SourceFile> Lexer::OpenFile(const std::string& name) {
 }
 
 bool
-Lexer::PlungeFile(const char* name, int try_currentpath, int try_includepaths)
+Lexer::PlungeFile(const token_pos_t& from, const std::string& name, int try_currentpath,
+                  int try_includepaths)
 {
-    bool result = false;
-    char* pcwd = NULL;
-    char cwd[PATH_MAX];
-
     if (try_currentpath) {
-        result = PlungeQualifiedFile(name);
-        if (!result) {
-            /* failed to open the file in the active directory, try to open the file
-             * in the same directory as the current file --but first check whether
-             * there is a (relative) path for the current file
-             */
-            const char* ptr;
-            if ((ptr = strrchr(state_.inpf->name(), DIRSEP_CHAR)) != 0) {
-                int len = (int)(ptr - state_.inpf->name()) + 1;
-                if (len + strlen(name) < PATH_MAX) {
-                    char path[PATH_MAX];
-                    SafeStrcpyN(path, sizeof(path), state_.inpf->name(), len);
-                    SafeStrcat(path, sizeof(path), name);
-                    result = PlungeQualifiedFile(path);
-                }
-            }
-        } else {
-            pcwd = getcwd(cwd, sizeof(cwd));
-            if (!pcwd) {
-                error(194, "can't get current working directory, either the internal buffer is too small or the working directory can't be determined.");
-            }
+        if (PlungeQualifiedFile(from, name))
+            return true;
 
-#ifdef _WIN32
-            // make the drive letter on windows lower case to be in line with the rest of SP, as they have a small drive letter in the path
-            cwd[0] = tolower(cwd[0]);
-#endif
+        // failed to open the file in the active directory, try to open the file
+        // in the same directory as the current file --but first check whether
+        // there is a (relative) path for the current file
+        fs::path current_path(state_.inpf->name());
+        auto parent_path = current_path.parent_path();
+        if (!parent_path.empty()) {
+            auto new_path = parent_path / name;
+            if (PlungeQualifiedFile(from, new_path.string()))
+                return true;
         }
     }
 
-    if (!result && try_includepaths && name[0] != DIRSEP_CHAR) {
+    if (try_includepaths && !fs::path(name).is_absolute()) {
         auto& cc = CompileContext::get();
         for (const auto& inc_path : cc.options()->include_paths) {
-            auto path = inc_path + name;
-            if (PlungeQualifiedFile(path.c_str())) {
-                result = true;
-                break;
-            }
+            auto path = fs::path(inc_path) / fs::path(name);
+            if (PlungeQualifiedFile(from, path.string()))
+                return true;
         }
     }
 
-    if (pcwd) {
-        char path[PATH_MAX];
-        SafeSprintf(path, sizeof(path), "%s%s", pcwd, state_.inpf->name());
-        SetFileDefines(path);
-    } else {
-        SetFileDefines(state_.inpf->name());
-    }
-
-    return result;
+    return false;
 }
 
-void
-Lexer::SetFileDefines(std::string file)
-{
-    auto sepIndex = file.find_last_of(DIRSEP_CHAR);
-
-    std::string fileName = sepIndex == std::string::npos ? file : file.substr(sepIndex + 1);
-
-    if (DIRSEP_CHAR == '\\') {
-        auto pos = file.find('\\');
-        while (pos != std::string::npos) {
-            file.insert(pos + 1, 1, '\\');
-            pos = file.find('\\', pos + 2);
-        }
+std::string StringizePath(const fs::path& in_path) {
+    auto path = '"' + in_path.string() + '"';
+    auto pos = path.find('\\');
+    while (pos != std::string::npos) {
+        path.insert(pos + 1, 1, '\\');
+        pos = path.find('\\', pos + 2);
     }
+    return path;
+}
 
-    file.insert(file.begin(), '"');
-    fileName.insert(fileName.begin(), '"');
+void Lexer::SetFileDefines(const std::shared_ptr<SourceFile> file) {
+    if (file->is_builtin())
+        return;
 
-    file.push_back('"');
-    fileName.push_back('"');
+    fs::path path = fs::canonical(file->name());
 
-    AddMacro("__FILE_PATH__", file.c_str());
-    AddMacro("__FILE_NAME__", fileName.c_str());
+    auto full_path = StringizePath(path);
+    auto name = StringizePath(path.filename());
+
+    AddMacro("__FILE_PATH__", full_path.c_str());
+    AddMacro("__FILE_NAME__", name.c_str());
 }
 
 void Lexer::CheckLineEmpty(bool allow_semi) {
@@ -200,7 +173,7 @@ void Lexer::CheckLineEmpty(bool allow_semi) {
         if (tok == ';' && allow_semi && peek_same_line() == tEOL)
             break;
         if (errors.ok() && tok >= ' ')
-            error(38);
+            report(38);
     }
 }
 
@@ -209,7 +182,7 @@ Lexer::SynthesizeIncludePathToken()
 {
     SkipLineWhitespace();
 
-    auto tok = PushSynthesizedToken(tSYN_INCLUDE_PATH, column());
+    auto tok = PushSynthesizedToken(tSYN_INCLUDE_PATH, pos());
 
     char open_c = peek();
     char close_c;
@@ -223,35 +196,33 @@ Lexer::SynthesizeIncludePathToken()
 
     SkipLineWhitespace();
 
-    char name[PATH_MAX];
+    std::string name;
 
     int i = 0;
     while (true) {
         char c = peek();
         if (c == close_c || c == '\0' || i >= (int)sizeof(name) - 1 || IsNewline(c))
             break;
-        if (DIRSEP_CHAR != '/' && c == '/') {
-            name[i++] = DIRSEP_CHAR;
+        if (fs::path::preferred_separator != '/' && c == '/') {
+            name.push_back(fs::path::preferred_separator);
             advance();
         } else {
-            name[i++] = advance();
+            name.push_back(advance());
         }
     }
-    while (i > 0 && name[i - 1] <= ' ')
-        i--; /* strip trailing whitespace */
-    assert(i < (int)sizeof name);
-    name[i] = '\0'; /* zero-terminate the string */
+    while (!name.empty() && name.back() == ' ')
+        name.pop_back();
 
     if (close_c) {
         if (advance() != close_c)
-            error(37);
+            report(37);
     }
 
     CheckLineEmpty();
 
     if (!open_c)
         open_c = '"';
-    tok->data = ke::StringPrintf("%c%s", open_c, name);
+    tok->atom = cc_.atom(ke::StringPrintf("%c%s", open_c, name.c_str()));
 }
 
 /*  ftoi
@@ -269,11 +240,8 @@ Lexer::SynthesizeIncludePathToken()
  *  o  at least one digit must follow the period; "6." is not a valid number,
  *     you should write "6.0"
  */
-void Lexer::lex_float(full_token_t* tok, cell_t whole) {
-    unsigned long dbase = 1;
-
+void Lexer::lex_float(full_token_t* tok, double whole) {
     double fnum = whole;
-    unsigned long dnum = whole;
 
     double ffrac = 0.0;
     double fmult = 1.0;
@@ -285,8 +253,6 @@ void Lexer::lex_float(full_token_t* tok, cell_t whole) {
         if (c != '_') {
             ffrac = (ffrac * 10.0) + (c - '0');
             fmult = fmult / 10.0;
-            dbase /= 10L;
-            dnum += (c - '0') * dbase;
         }
     }
     fnum += ffrac * fmult; /* form the number so far */
@@ -304,23 +270,27 @@ void Lexer::lex_float(full_token_t* tok, cell_t whole) {
                 break;
             advance();
             exp = (exp * 10) + (c - '0');
+            ndigits++;
         }
         if (!ndigits)
-            error(425);
+            report(425);
         fmult = pow(10.0, exp * sign);
         fnum *= fmult;
-        dnum *= (unsigned long)(fmult + 0.5);
     }
 
-    /* floating point */
-    float value = (float)fnum;
-    tok->value = sp::FloatCellUnion(value).cell;
-    tok->id = tRATIONAL;
+    if (match_char('d')) {
+        tok->atom = cc_.atom(std::to_string(ke::BitCast<uint64_t>(fnum)));
+        tok->id = tDOUBLE_LITERAL;
+    } else {
+        float value = (float)fnum;
+        tok->numeric_value = FloatCellUnion(value).cell;
+        tok->id = tRATIONAL;
+    }
 }
 
-int Lexer::preproc_expr(cell* val, int* tag) {
-    ke::SaveAndSet<bool> forbid_const(&Parser::sInPreprocessor, true);
-    return Parser::PreprocExpr(val, tag); /* get value (or 0 on error) */
+int Lexer::preproc_expr(cell* val, Type** type) {
+    ke::SaveAndSet<bool> forbid_const(&cc_.in_preprocessor(), true);
+    return Parser::PreprocExpr(val, type); /* get value (or 0 on error) */
 }
 
 enum {
@@ -364,11 +334,11 @@ void Lexer::HandleDirectives() {
         // being in a non-skipped section.
         case tpELSE:
             if (ifstack_.empty()) {
-                error(26);
+                report(26);
                 break;
             }
             if ((ifstack_.back() & HANDLED_ELSE) == HANDLED_ELSE)
-                error(60); /* multiple #else directives between #if ... #endif */
+                report(60); /* multiple #else directives between #if ... #endif */
             ifstack_.back() |= (char)(SKIPMODE | HANDLED_ELSE);
             CheckLineEmpty();
             HandleSkippedSection();
@@ -376,11 +346,11 @@ void Lexer::HandleDirectives() {
 
         case tpELSEIF: {
             if (ifstack_.empty()) {
-                error(26);
+                report(26);
                 break;
             }
             if ((ifstack_.back() & HANDLED_ELSE) == HANDLED_ELSE)
-                error(61); /* #elseif directive may not follow an #else */
+                report(61); /* #elseif directive may not follow an #else */
             ifstack_.back() |= (char)SKIPMODE;
             HandleSkippedSection();
             break;
@@ -388,7 +358,7 @@ void Lexer::HandleDirectives() {
 
         case tpENDIF:
             if (ifstack_.empty()) {
-                error(26); /* no matching "#if" */
+                report(26); /* no matching "#if" */
                 break;
             }
             ifstack_.pop_back();
@@ -399,14 +369,14 @@ void Lexer::HandleDirectives() {
 
         case tINCLUDE: /* #include directive */
         case tpTRYINCLUDE: {
-            auto col = current_token()->start.col;
+            auto pos = current_token()->start;
             SynthesizeIncludePathToken();
-            PushSynthesizedToken((TokenKind)tok, col);
+            PushSynthesizedToken((TokenKind)tok, pos);
             break;
         }
         case tpASSERT:
         {
-            ke::SaveAndSet<bool> reset(&Parser::sDetectedIllegalPreprocessorSymbols, false);
+            ke::SaveAndSet<bool> reset(&cc_.detected_illegal_preproc_symbols(), false);
 
             cell val = 0;
             preproc_expr(&val, NULL); /* get constant expression (or 0 on error) */
@@ -420,7 +390,7 @@ void Lexer::HandleDirectives() {
             {
                 ke::SaveAndSet<bool> no_macros(&allow_substitutions_, false);
                 if (lex() != tSYMBOL) {
-                    error(207);
+                    report(207);
                     break;
                 }
             }
@@ -430,16 +400,16 @@ void Lexer::HandleDirectives() {
                     ctrlchar_ = cc_.options()->ctrlchar_org;
                 } else {
                     if (tok == tNUMBER)
-                        ctrlchar_ = (char)current_token()->value;
+                        ctrlchar_ = (char)current_token()->value();
                     else
-                        error(27); /* invalid character constant */
+                        report(27); /* invalid character constant */
                 }
             } else if (current_token()->atom->str() == "deprecated") {
                 deprecate_ = SkimUntilEndOfLine();
             } else if (current_token()->atom->str() == "dynamic") {
                 preproc_expr(&cc_.options()->pragma_dynamic, NULL);
             } else if (current_token()->atom->str() == "rational") {
-                error(249);
+                report(250);
                 SkimUntilEndOfLine();
             } else if (current_token()->atom->str() == "semicolon") {
                 cell val;
@@ -448,7 +418,7 @@ void Lexer::HandleDirectives() {
             } else if (current_token()->atom->str() == "newdecls") {
                 int tok = lex_same_line();
                 if (tok != tSYMBOL) {
-                    error(146);
+                    report(146);
                     break;
                 }
                 auto atom = current_token()->atom;
@@ -457,13 +427,13 @@ void Lexer::HandleDirectives() {
                 else if (atom->str() == "optional")
                     state_.require_newdecls = false;
                 else
-                    error(146);
+                    report(146);
             } else if (current_token()->atom->str() == "tabsize") {
                 cell val;
                 preproc_expr(&val, NULL);
                 cc_.options()->tabsize = (int)val;
             } else if (current_token()->atom->str() == "unused") {
-                unsigned col = column();
+                auto pos = current_token()->start;
                 if (!need_same_line(tSYMBOL))
                     break;
 
@@ -474,10 +444,10 @@ void Lexer::HandleDirectives() {
                     parts.emplace_back(current_token()->atom->str());
                 }
 
-                auto tok = PushSynthesizedToken(tSYN_PRAGMA_UNUSED, col);
-                tok->data = ke::Join(parts, ",");
+                auto tok = PushSynthesizedToken(tSYN_PRAGMA_UNUSED, pos);
+                tok->atom = cc_.atom(ke::Join(parts, ","));
             } else {
-                error(207); /* unknown #pragma */
+                report(207); /* unknown #pragma */
             }
             CheckLineEmpty(true);
             break;
@@ -488,17 +458,20 @@ void Lexer::HandleDirectives() {
             state_.pos = state_.end;
             break;
         case tpDEFINE: {
-            sp::Atom* symbol;
+            Atom* symbol;
             {
                 ke::SaveAndSet<bool> no_macros(&allow_substitutions_, false);
                 ke::SaveAndSet<bool> no_keywords(&allow_keywords_, false);
+
                 if (!needsymbol(&symbol))
                     break;
             }
             if (!alpha(symbol->str()[0])) {
-                error(74); /* pattern must start with an alphabetic character */
+                report(74); /* pattern must start with an alphabetic character */
                 break;
             }
+
+            auto macro_pos = current_token()->start;
 
             ke::Maybe<tr::vector<int>> args;
             if (match_char('(')) {
@@ -552,11 +525,12 @@ void Lexer::HandleDirectives() {
             macro->pattern = symbol;
             macro->documentation = std::move(deprecate_);
             macro->deprecated = !macro->documentation.empty();
+            macro->pos = macro_pos;
 
             tr::vector<size_t>* arg_positions = nullptr;
             if (macro->args)
                 arg_positions =  &macro->arg_positions;
-            macro->substitute = SkimUntilEndOfLine(arg_positions);
+            macro->substitute = cc_.atom(SkimUntilEndOfLine(arg_positions));
 
             macros_[symbol] = std::move(macro);
             break;
@@ -580,7 +554,7 @@ void Lexer::HandleDirectives() {
             break;
         }
         default:
-            error(31); /* unknown compiler directive */
+            report(31); /* unknown compiler directive */
     }
 
     // Make sure we eat everything remaining on the line.
@@ -619,7 +593,7 @@ void Lexer::HandleSkippedSection() {
                 case tpELSE:
                     // Handle errors in the if/else structure even if skipping.
                     if ((ifstack_.back() & HANDLED_ELSE) == HANDLED_ELSE) {
-                        error(60); /* multiple #else directives between #if ... #endif */
+                        report(60); /* multiple #else directives between #if ... #endif */
                         continue;
                     }
                     if ((ifstack_.back() & PARSEMODE) != PARSEMODE) {
@@ -636,7 +610,7 @@ void Lexer::HandleSkippedSection() {
 
                 case tpELSEIF:
                     if ((ifstack_.back() & HANDLED_ELSE) == HANDLED_ELSE) {
-                        error(61); /* #elseif directive may not follow an #else */
+                        report(61); /* #elseif directive may not follow an #else */
                         continue;
                     }
 
@@ -666,7 +640,7 @@ void Lexer::HandleSkippedSection() {
 
                     if (!IsSkipping())
                         return;
-                    break;
+                    continue;
 
                 default:
                     continue;
@@ -782,9 +756,6 @@ bool Lexer::FindNextToken() {
         auto work_line = line_start();
         bool is_line_start = (work_line == work_start) && !IsInMacro();
 
-        if (is_line_start)
-            stmtindent_ = 0;
-
         // Skip whitespace.
         while (true) {
             char c = peek();
@@ -793,16 +764,6 @@ bool Lexer::FindNextToken() {
 
             if (c == '\r' || c == '\n')
                 break;
-
-            if (is_line_start) {
-                int indent = 1;
-                if (c == '\t') {
-                    int tabsize = cc_.options()->tabsize;
-                    if (tabsize != 0)
-                        indent = (int)(tabsize - (stmtindent_ + tabsize) % tabsize);
-                }
-                stmtindent_ += indent;
-            }
 
             advance();
         }
@@ -853,11 +814,16 @@ bool Lexer::FindNextToken() {
                     return false;
                 else if (!allow_end_of_file_)
                     return false;
+                if (more()) {
+                    report(227);
+                    advance();
+                    continue;
+                }
                 HandleEof();
                 continue;
 
             default:
-                if (is_line_start && c < ' ') {
+                if ((uint8_t)c >= 0x80 || (is_line_start && c < ' ')) {
                     // Preserve old behavior where garbage characters at the
                     // start of the line were ignored. Except warn about it
                     // now.
@@ -890,13 +856,20 @@ bool Lexer::MaybeHandleLineContinuation() {
     return true;
 }
 
+// Returns true if the EOF resulted in a file change.
 void Lexer::HandleEof() {
     assert(!more());
+
+    if (prev_state_.empty() && !file_queue_.empty()) {
+        auto file = ke::PopFront(&file_queue_);
+        EnterFile(std::move(file), {});
+        return;
+    }
 
     if (prev_state_.empty()) {
         freading_ = false;
         if (!ifstack_.empty())
-            error(1, "#endif", "-end of file-");
+            report(1) << "#endif" << "-end of file-";
         return;
     }
 
@@ -906,6 +879,8 @@ void Lexer::HandleEof() {
         if (p != macros_in_use_.end())
             macros_in_use_.erase(p);
     }
+
+    state_ = ke::PopBack(&prev_state_);
 
     // Restore any saved tokens.
     if (state_.token_buffer) {
@@ -918,9 +893,10 @@ void Lexer::HandleEof() {
         }
         for (size_t i = 0; i < state_.saved_tokens.size(); i++)
             lexpush();
-    }
 
-    state_ = ke::PopBack(&prev_state_);
+        state_.token_buffer = nullptr;
+        state_.saved_tokens.clear();
+    }
 
     /* this condition held before including the file */
     if (!was_in_macro) {
@@ -930,7 +906,7 @@ void Lexer::HandleEof() {
         assert(skiplevel_ == ifstack_.size());
 
         assert(!IsSkipping());   /* idem ditto */
-        SetFileDefines(state_.inpf->name());
+        SetFileDefines(state_.inpf);
     }
 }
 
@@ -944,7 +920,6 @@ void Lexer::HandleNewline(char c, char continuation) {
     if (continuation != '\\') {
         state_.tokline++;
         tokens_on_line_ = 0;
-        lexnewline_ = true;
     }
     state_.line_start = char_stream();
 }
@@ -961,8 +936,10 @@ void Lexer::HandleSingleLineComment() {
     while (true) {
         char c = peek();
         if (c == '\0' || IsNewline(c)) {
-            if (prev_c == '\\')
-                error(49); // invalid line continuation
+            if (prev_c == '\\') {
+                auto pos = GetTokenPos();
+                report(pos, 49); // invalid line continuation
+            }
             break;
         }
         if (!IsSpace(c))
@@ -987,12 +964,12 @@ void Lexer::HandleMultiLineComment() {
         }
         if (match_char('/')) {
             if (peek() == '*')
-                error(216); // nested comment
+                report(GetTokenPos(), 216); // nested comment
             continue;
         }
         char c = peek();
         if (c == '\0') {
-            error(1, "*/", "-end of file-");
+            report(GetTokenPos(), 1) << "*/" << "-end of file-";
             return;
         }
         if (IsNewline(c)) {
@@ -1007,30 +984,255 @@ void Lexer::HandleMultiLineComment() {
     }
 }
 
-void Lexer::packedstring(full_token_t* tok, char term) {
+// Minimal multiline string verification, mainly targeting closing quotes.
+bool Lexer::multilinestring_get_indent(std::string& indent, const unsigned char*& end, int quote_count)
+{
+    auto start_pos = char_stream();
+    auto line_pos = char_stream();
+    end = char_stream();
+
+    bool only_indent = true;
+    int current_quotes = 0;
+
     while (true) {
         char c = peek();
-        if (c == term || c == 0)
-            break;
-        if (c == '\\') {
-            if (MaybeHandleLineContinuation())
-                continue;
+        if (c == 0)
+            return false;
+
+        if (c == '\"') {
+            if (++current_quotes == quote_count) {
+                if (!only_indent)
+                    return false;
+                break;
+            }
+            advance();
+            continue;
         }
-        if (IsNewline(c))
+
+        current_quotes = 0;
+
+        if (IsNewline(c)) {
+            if (advance() == '\r' && !match_char('\n'))
+                return false;
+            line_pos = char_stream();
+            end = char_stream();
+            only_indent = true;
+            continue;
+        } else {
+            only_indent = only_indent && IsSpace(c);
+        }
+
+        advance();
+    }
+
+    backtrack(line_pos);
+
+    while (true) {
+        char c = peek();
+        if (IsSpace(c)) {
+            indent.push_back(c);
+            advance();
+        } else {
             break;
-        packedstring_char(tok);
+        }
+    }
+
+    backtrack(start_pos);
+    return true;
+}
+
+void Lexer::multilinestring_multi(std::string* data, int quote_count) {
+    const unsigned char* end = nullptr;
+    std::string indent;
+    if (!multilinestring_get_indent(indent, end, quote_count)) {
+        report(37);
+        return;
+    }
+
+    const unsigned char* quote_pos = nullptr;
+    bool ate_indent = false;
+    bool only_indent = true;
+
+    while (true) {
+        char c = peek();
+        assert(c != 0);
+
+        if (!ate_indent) {
+            ate_indent = true;
+            if (!IsNewline(c)) {
+                for (char w : indent) {
+                    if (w != c) {
+                        report(37);
+                        return;
+                    }
+                    c = advance();
+                }
+                c = peek();
+            }
+        }
+
+        if (c == '\"') {
+            if (quote_pos) {
+                if (char_stream() - quote_pos == quote_count-1) {
+                    break;
+                }
+            } else {
+                quote_pos = char_stream();
+            }
+            advance();
+            continue;
+        } else {
+            if (quote_pos) {
+                for (int i = 0, count = (char_stream() - quote_pos); i < count; i++) {
+                    data->push_back('\"');
+                }
+                quote_pos = nullptr;
+            }
+            only_indent = only_indent && (IsSpace(c) || IsNewline(c));
+        }
+
+        if (IsNewline(c)) {
+            if (advance() == '\r' && !match_char('\n'))
+                return;
+            if (char_stream() == end) {
+                if (only_indent) {
+                    // A fix for empty lines...
+                    data->push_back('\n');
+                }
+                // skip any whitespace....
+                for (int i = indent.length() + quote_count - 1; i; --i) {
+                    advance();
+                }
+                return;
+            }
+            data->push_back('\n');
+            ate_indent = false;
+            only_indent = true;
+            quote_pos = nullptr;
+            continue;
+        }
+
+        packedstring_char(data);
     }
 }
 
-void Lexer::packedstring_char(full_token_t* tok) {
+void Lexer::multilinestring_single(std::string* data, int quote_count) {
+    const unsigned char* quote_pos = nullptr;
+    while (true) {
+        char c = peek();
+        if (c == 0)
+            return;
+        if (c == '\"') {
+            if (quote_pos) {
+                if (char_stream() - quote_pos == quote_count - 1) {
+                    // we peek()'d the last quote!
+                    return;
+                }
+            } else {
+                quote_pos = char_stream();
+            }
+            advance();
+            continue;
+        } else {
+            if (quote_pos) {
+                // push those quotes we were skipping since it's not the end...
+                for (int i = 0, count = (char_stream() - quote_pos); i < count; i++) {
+                    data->push_back('\"');
+                }
+                quote_pos = nullptr;
+            }
+        }
+        if (c == '\\') {
+            if (MaybeHandleLineContinuation())
+                continue;
+            if (state_.pos + 1 >= state_.end) {
+                data->push_back('\\');
+                break;
+            }
+        }
+        if (IsNewline(c))
+            break;
+        packedstring_char(data);
+    }
+}
+
+// On success, char_stream() will be pointing to the last double-quote character.  This is so we don't have to edit LexStringLiteral() 😇
+void Lexer::multilinestring(std::string* data) {
+    assert(peek() == '\"' && peek2() == '\"');
+    advance();
+    advance();
+
+    int quote_count = 3;
+
+    while (true) {
+        char c = peek();
+        if (c == 0)
+            return;
+        if (c != '\"')
+            break;
+        quote_count += 1;
+        advance();
+    }
+
+    if (IsNewline(peek())) {
+        if (advance() == '\r' && !match_char('\n'))
+            return;
+        multilinestring_multi(data, quote_count);
+    } else {
+        multilinestring_single(data, quote_count);
+    }
+}
+
+void Lexer::packedstring(full_token_t* tok, char term) {
+    std::string data;
+    bool might_be_multiline = true;
+    while (true) {
+        char c = peek();
+        if (might_be_multiline && c == term) {
+            // packedstring() starts at the character after the opening-quote
+            // so first peek() found the second quote...
+            // and maybe peek2() will find a third...
+            if (peek2() == term) {
+                multilinestring(&data);
+                break;
+            }
+        }
+        if (c == term || c == 0)
+            break;
+        might_be_multiline = false;
+        if (c == '\\') {
+            if (MaybeHandleLineContinuation())
+            {
+                // New line was escaped, eat all leading whitespace to match previous behavior
+                while (true) {
+                    char c = peek();
+                    if (!IsSpace(c))
+                        break;
+                    advance();
+                }
+                continue;
+            }
+            if (state_.pos + 1 >= state_.end) {
+                data.push_back('\\');
+                break;
+            }
+        }
+        if (IsNewline(c))
+            break;
+        packedstring_char(&data);
+    }
+    tok->atom = cc_.atom(data);
+}
+
+void Lexer::packedstring_char(std::string* data) {
     bool is_codepoint;
     cell ch = litchar(kLitcharUtf8, &is_codepoint);
     if (ch < 0)
         return;
     if (is_codepoint)
-        UnicodeCodepointToUtf8(ch, &tok->data);
+        UnicodeCodepointToUtf8(ch, data);
     else
-        tok->data.push_back(static_cast<char>(ch));
+        data->push_back(static_cast<char>(ch));
 }
 
 /*  lex(lexvalue,lexsym)        Lexical Analysis
@@ -1104,6 +1306,7 @@ const char* sc_tokens[] = {"*=",
                            "...",
                            "..",
                            "::",
+                           "->",
                            "acquire",
                            "as",
                            "assert",
@@ -1145,6 +1348,7 @@ const char* sc_tokens[] = {"*=",
                            "int64",
                            "interface",
                            "intn",
+                           "INVALID_FUNCTION",
                            "let",
                            "methodmap",
                            "namespace",
@@ -1161,6 +1365,7 @@ const char* sc_tokens[] = {"*=",
                            "readonly",
                            "return",
                            "sealed",
+                           "shared",
                            "sizeof",
                            "static",
                            "static_assert",
@@ -1207,7 +1412,9 @@ const char* sc_tokens[] = {"*=",
                            ";",
                            ";",
                            "-integer value-",
+                           "-number value-",
                            "-float value-",
+                           "-double value-",
                            "-identifier-",
                            "-label-",
                            "-string-",
@@ -1216,7 +1423,7 @@ const char* sc_tokens[] = {"*=",
                            "-include-path-",
                            "-end of line-",
                            "-declaration-",
-                           "-macro"};
+                           "-macro-"};
 
 Lexer::Lexer(CompileContext& cc)
   : cc_(cc)
@@ -1227,20 +1434,30 @@ Lexer::Lexer(CompileContext& cc)
     const int kStart = tMIDDLE + 1;
     const char** tokptr = &sc_tokens[kStart - tFIRST];
     for (int i = kStart; i <= tLAST; i++, tokptr++) {
-        sp::Atom* atom = gAtoms.add(*tokptr);
+        Atom* atom = cc_.atom(*tokptr);
         assert(keywords_.count(atom) == 0);
         keywords_.emplace(atom, i);
     }
 }
 
-void Lexer::Init(std::shared_ptr<SourceFile> sf) {
+Lexer::~Lexer() {}
+
+void Lexer::AddFile(std::shared_ptr<SourceFile> sf) {
+    file_queue_.emplace_back(std::move(sf));
+}
+
+void Lexer::Init() {
+    assert(!file_queue_.empty());
+
     freading_ = true;
-    EnterFile(std::move(sf));
+
+    auto sf = ke::PopFront(&file_queue_);
+    EnterFile(std::move(sf), {});
 }
 
 void Lexer::Start() {
-    defined_atom_ = gAtoms.add("defined");
-    line_atom_ = gAtoms.add("__LINE__");
+    defined_atom_ = cc_.atom("defined");
+    line_atom_ = cc_.atom("__LINE__");
 }
 
 std::string get_token_string(int tok_id) {
@@ -1253,7 +1470,7 @@ std::string get_token_string(int tok_id) {
     return StringPrintf("%s", sc_tokens[tok_id - tFIRST]);
 }
 
-int Lexer::LexKeywordImpl(sp::Atom* atom) {
+int Lexer::LexKeywordImpl(Atom* atom) {
     auto iter = keywords_.find(atom);
     if (iter != keywords_.end())
         return iter->second;
@@ -1268,7 +1485,6 @@ IsUnimplementedKeyword(int token)
         case tAS:
         case tCATCH:
         case tCAST_TO:
-        case tDOUBLE:
         case tEXPLICIT:
         case tFINALLY:
         case tFOREACH:
@@ -1281,10 +1497,8 @@ IsUnimplementedKeyword(int token)
         case tINT64:
         case tINTERFACE:
         case tINTN:
-        case tLET:
         case tNAMESPACE:
         case tPACKAGE:
-        case tPRIVATE:
         case tPROTECTED:
         case tREADONLY:
         case tSEALED:
@@ -1321,7 +1535,7 @@ Lexer::advance_token_ptr()
 }
 
 full_token_t*
-Lexer::PushSynthesizedToken(TokenKind kind, int col)
+Lexer::PushSynthesizedToken(TokenKind kind, const token_pos_t& pos)
 {
     ke::SaveAndSet<token_buffer_t*> switch_buffer(&token_buffer_, &normal_buffer_);
 
@@ -1330,13 +1544,8 @@ Lexer::PushSynthesizedToken(TokenKind kind, int col)
     // Now fill it in.
     auto tok = current_token();
     tok->id = kind;
-    tok->value = 0;
-    tok->data.clear();
     tok->atom = nullptr;
-    tok->start.line = state_.tokline;
-    tok->start.col = col;
-    tok->start.file = state_.inpf->sources_index();
-    tok->end = tok->start;
+    tok->start = token_pos_t(pos, state_.tokline);
     lexpush();
     return tok;
 }
@@ -1362,11 +1571,13 @@ int Lexer::lex() {
     return LexNewToken();
 }
 
+bool Lexer::freading() const {
+    return freading_;
+}
+
 int Lexer::LexNewToken() {
     full_token_t* tok = advance_token_ptr();
     *tok = {};
-
-    lexnewline_ = false;
 
     do {
         if (!FindNextToken()) {
@@ -1374,9 +1585,11 @@ int Lexer::LexNewToken() {
                 // We hit the end of the line; preprocessor should not eat more
                 // tokens without a continuation.
                 FillTokenPos(&tok->start);
-                FillTokenPos(&tok->end);
                 return tok->id = tEOL;
             }
+
+            // Always fill a valid location.
+            FillTokenPos(&tok->start);
             return 0;
         }
 
@@ -1394,7 +1607,6 @@ int Lexer::LexNewToken() {
         // Current token may be different if we're in the preproc buffer, so
         // grab it.
         tok = current_token();
-        FillTokenPos(&tok->end);
 
         if (tok->id == tSTRING && !in_string_continuation_) {
             LexStringContinuation();
@@ -1408,10 +1620,19 @@ int Lexer::LexNewToken() {
     return tok->id;
 }
 
+token_pos_t Lexer::GetTokenPos() {
+    token_pos_t pos;
+    FillTokenPos(&pos);
+    return pos;
+}
+
 void Lexer::FillTokenPos(token_pos_t* pos) {
-    pos->line = state_.tokline;
-    pos->col = (int)(char_stream() - line_start());
-    pos->file = state_.inpf->sources_index();
+    uint32_t offset = state_.pos - state_.start;
+    if (!state_.macro)
+        *pos = token_pos_t(state_.loc_range.FilePos(offset), state_.tokline);
+    else
+        *pos = token_pos_t(state_.loc_range.MacroPos(offset), state_.tokline);
+    assert(pos->valid());
 }
 
 void Lexer::LexIntoToken(full_token_t* tok) {
@@ -1472,6 +1693,8 @@ void Lexer::LexIntoToken(full_token_t* tok) {
                 tok->id = taSUB;
             else if (match_char('-'))
                 tok->id = tDEC;
+            else if (match_char('>'))
+                tok->id = tARROW;
             else
                 tok->id = '-';
             return;
@@ -1581,11 +1804,11 @@ void Lexer::LexIntoToken(full_token_t* tok) {
         case '\'':
             advance(); /* skip quote */
             tok->id = tCHAR_LITERAL;
-            tok->value = litchar(0);
+            tok->numeric_value = litchar(0);
             if (peek() == '\'') {
                 advance(); /* skip final quote */
             } else {
-                error(27); /* invalid character constant (must be one character) */
+                report(27); /* invalid character constant (must be one character) */
 
                 // Eat tokens on the same line until we can close the malformed
                 // string.
@@ -1614,7 +1837,7 @@ void Lexer::LexIntoToken(full_token_t* tok) {
 }
 
 bool Lexer::lex_number(full_token_t* tok) {
-    cell value = 0;
+    uint64_t value = 0;
 
     int base = 10;
     int ndigits = 0;
@@ -1652,13 +1875,24 @@ bool Lexer::lex_number(full_token_t* tok) {
 
         if (digit >= base) {
             if (errors.ok())
-                error(86);
+                report(86);
             continue;
         }
         if (c == '_')
             continue;
 
-        value = (value * base) + digit;
+        if (!IsUint64MultiplySafe(value, base)) {
+            report(135);
+            break;
+        }
+        value *= base;
+
+        if (!IsUint64AddSafe(value, digit)) {
+            report(135);
+            break;
+        }
+        value += digit;
+
         ndigits++;
     }
 
@@ -1668,9 +1902,9 @@ bool Lexer::lex_number(full_token_t* tok) {
         return false;
 
     if (alphanum(peek()))
-        error(53);
+        report(53);
     else if (!ndigits)
-        error(424);
+        report(424);
 
     if (base == 10 && match_char('.')) {
         if (IsDigit(peek())) {
@@ -1680,36 +1914,53 @@ bool Lexer::lex_number(full_token_t* tok) {
         backtrack();
     }
 
-    tok->id = tNUMBER;
-    tok->value = value;
+    int64_t i64 = value;
+
+    if (value > UINT_MAX ||
+        (base == 10 && (i64 < INT_MIN || i64 > INT_MAX)))
+    {
+        tok->id = tNUMBER64;
+        tok->atom = cc_.atom(std::to_string(value));
+    } else {
+        tok->id = tNUMBER;
+        tok->numeric_value = value;
+    }
     return true;
 }
 
 void Lexer::LexStringLiteral(full_token_t* tok, int flags) {
     tok->id = tSTRING;
-    tok->data.clear();
     tok->atom = nullptr;
-    tok->value = -1;  // Catch consumers expecting automatic litadd().
 
     assert(peek() == '\"' || peek() == '\'');
 
     if (match_char('\"')) {
         packedstring(tok, '\"');
         if (!match_char('\"'))
-            error(37);
+            report(37);
     } else {
         advance();
-        packedstring_char(tok);
+
+        std::string data;
+        packedstring_char(&data);
+        tok->atom = cc_.atom(data);
+
         /* invalid char declaration */
         if (!match_char('\''))
-            error(27); /* invalid character constant (must be one character) */
+            report(27); /* invalid character constant (must be one character) */
     }
 }
 
-bool Lexer::LexKeyword(full_token_t* tok, sp::Atom* atom) {
+bool Lexer::LexKeyword(full_token_t* tok, Atom* atom) {
     int tok_id = LexKeywordImpl(atom);
     if (!tok_id)
         return false;
+
+    if (tok_id == tDEFINED && !IsPreprocessing()) {
+        tok->id = tSYMBOL;
+        tok->atom = atom;
+        return true;
+    }
 
     if (IsUnimplementedKeyword(tok_id)) {
         // Try to gracefully error.
@@ -1741,7 +1992,7 @@ void Lexer::LexSymbolOrKeyword(full_token_t* tok) {
     char first_char = advance();
     assert(alpha(first_char) || first_char == '#');
 
-    bool maybe_keyword = (first_char != PUBLIC_CHAR) && allow_keywords_;
+    bool maybe_keyword = allow_keywords_;
     while (true) {
         char c = peek();
         if (IsDigit(c)) {
@@ -1757,21 +2008,17 @@ void Lexer::LexSymbolOrKeyword(full_token_t* tok) {
     }
 
     size_t len = char_stream() - token_start;
-    if (len == 1 && first_char == PUBLIC_CHAR) {
-        tok->id = PUBLIC_CHAR;
-        return;
-    }
 
     // Handle preprocessor keywords (ugh).
-    sp::Atom* atom = gAtoms.add((const char *)token_start, len);
-    if (atom == defined_atom_) {
+    Atom* atom = cc_.atom((const char *)token_start, len);
+    if (IsPreprocessing() && atom == defined_atom_) {
         tok->id = tDEFINED;
         return;
     }
 
     if (atom == line_atom_) {
         tok->id = tNUMBER;
-        tok->value = state_.fline;
+        tok->numeric_value = state_.fline;
         return;
     }
 
@@ -1794,10 +2041,10 @@ void Lexer::LexSymbolOrKeyword(full_token_t* tok) {
     }
 
     tok->id = 0;
-    error(31);
+    report(31);
 }
 
-void Lexer::LexSymbol(full_token_t* tok, sp::Atom* atom) {
+void Lexer::LexSymbol(full_token_t* tok, Atom* atom) {
     tok->atom = atom;
     tok->id = tSYMBOL;
 
@@ -1805,10 +2052,10 @@ void Lexer::LexSymbol(full_token_t* tok, sp::Atom* atom) {
         if (allow_tags_) {
             tok->id = tLABEL;
             advance();
-        } else if (gTypes.find(atom)) {
+        } else if (cc_.types()->findBuiltin(atom)) {
             // This looks like a tag override (a tag with this name exists), but
             // tags are not allowed right now, so it is probably an error.
-            error(220);
+            report(220);
         }
     } else if (atom->str().size() == 1 && atom->str()[0] == '_') {
         // By itself, '_' is not a symbol but a placeholder. However, '_:' is
@@ -1894,7 +2141,7 @@ Lexer::match(int token)
         lexpush();
 
         if (!NeedSemicolon() &&
-            (lexnewline_ || !freading_ || peek_same_line() == tEOL))
+            (!freading_ || peek_same_line() == tEOL))
         {
             // Push "tok" back, because it is the token following the implicit statement
             // termination (newline) token.
@@ -1925,23 +2172,21 @@ bool Lexer::need(int token) {
 void Lexer::NeedTokenError(int token, int got) {
     char s1[20], s2[20];
     if (token < 256)
-        sprintf(s1, "%c", (char)token); /* single character token */
+        SafeSprintf(s1, sizeof(s1), "%c", (char)token); /* single character token */
     else
-        strcpy(s1, sc_tokens[token - tFIRST]); /* multi-character symbol */
+        SafeStrcpy(s1, sizeof(s1), sc_tokens[token - tFIRST]); /* multi-character symbol */
     if (!freading_)
-        strcpy(s2, "-end of file-");
+        SafeStrcpy(s2, sizeof(s2), "-end of file-");
     else if (got < 256)
-        sprintf(s2, "%c", (char)got);
+        SafeSprintf(s2, sizeof(s2), "%c", (char)got);
     else
-        strcpy(s2, sc_tokens[got - tFIRST]);
-    error(1, s1, s2); /* expected ..., but found ... */
+        SafeStrcpy(s2, sizeof(s2), sc_tokens[got - tFIRST]);
+    report(1) << s1 << s2; /* expected ..., but found ... */
 }
 
 // If the next token is on the current line, return that token. Otherwise,
 // return tNEWLINE.
-int
-Lexer::peek_same_line()
-{
+int Lexer::peek_same_line() {
     // We should not call this without having parsed at least one token.
     assert(token_buffer_->num_tokens > 0);
 
@@ -1949,8 +2194,8 @@ Lexer::peek_same_line()
     // token parsed. If fline == current token's line, we are guaranteed any
     // buffered token is still on the same line.
     if (token_buffer_->depth > 0 &&
-        current_token()->end.file == next_token()->start.file &&
-        current_token()->end.line == state_.fline)
+        current_token()->start.line == state_.fline &&
+        IsSameSourceFile(current_token()->start, next_token()->start))
     {
         return next_token()->id ? next_token()->id : tEOL;
     }
@@ -1964,8 +2209,8 @@ Lexer::peek_same_line()
 
     // If the next token starts on the line the last token ends, then the next
     // token is considered on the same line.
-    if (next.start.line == current_token()->end.line &&
-        next.start.file == current_token()->end.file)
+    if (next.start.line == current_token()->start.line &&
+        IsSameSourceFile(current_token()->start, next_token()->start))
     {
         return next.id;
     }
@@ -2023,10 +2268,10 @@ Lexer::require_newline(TerminatorPolicy policy)
 
     char s[20];
     if (tokid < 256)
-        sprintf(s, "%c", (char)tokid);
+        SafeSprintf(s, sizeof(s), "%c", (char)tokid);
     else
-        strcpy(s, sc_tokens[tokid - tFIRST]);
-    error(155, s);
+        SafeStrcpy(s, sizeof(s), sc_tokens[tokid - tFIRST]);
+    report(155) << s;
     return FALSE;
 }
 
@@ -2055,6 +2300,9 @@ cell Lexer::litchar(int flags, bool* is_codepoint) {
         is_codepoint = &tmp_codepoint;
     *is_codepoint = false;
 
+    if (!more())
+        return -1;
+
     if (!match_char(ctrlchar_)) { /* no escape character */
         cell raw = peek_unsigned();
         if ((flags & kLitcharUtf8) && !(flags & kLitcharSkipping)) {
@@ -2070,12 +2318,15 @@ cell Lexer::litchar(int flags, bool* is_codepoint) {
                 // Restore the character position and treat this as a raw byte.
                 state_.pos = saved_pos;
             }
-        } 
+        }
 
         assert(raw >= 0);
         advance();
         return raw;
     }
+
+    if (!more())
+        return -1;
 
     if (match_char(ctrlchar_))
         return ctrlchar_;
@@ -2109,9 +2360,9 @@ cell Lexer::litchar(int flags, bool* is_codepoint) {
         case 'x': {
             int digits = 0;
             c = 0;
-            while (true) {
+            while (digits < 2) {
                 char ch = peek();
-                if (!ishex(ch) || digits >= 3)
+                if (!ishex(ch))
                     break;
                 if (IsDigit(ch))
                     c = (c << 4) + (ch - '0');
@@ -2188,7 +2439,7 @@ cell Lexer::litchar(int flags, bool* is_codepoint) {
 int
 alpha(char c)
 {
-    return (isalpha(c) || c == '_' || c == PUBLIC_CHAR);
+    return (isalpha(c) || c == '_');
 }
 
 /*  alphanum
@@ -2211,6 +2462,21 @@ ishex(char c)
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
+/*  ParseInt64
+ *
+ *  Parse a decimal integer that makes up all of "str", without overflow.
+ */
+std::optional<int64_t>
+ParseInt64(const char* str)
+{
+    char* endptr;
+    errno = 0;
+    int64_t value = std::strtoll(str, &endptr, 10);
+    if (errno == ERANGE || endptr == str || *endptr != '\0')
+        return {};
+    return value;
+}
+
 /*  isoctal
  *
  *  Test if character "c" is an octal digit ("0".."7").
@@ -2222,7 +2488,7 @@ isoctal(char c)
 }
 
 bool
-Lexer::matchsymbol(sp::Atom** name)
+Lexer::matchsymbol(Atom** name)
 {
     if (lex() != tSYMBOL) {
         lexpush();
@@ -2233,10 +2499,10 @@ Lexer::matchsymbol(sp::Atom** name)
 }
 
 bool
-Lexer::needsymbol(sp::Atom** name)
+Lexer::needsymbol(Atom** name)
 {
     if (!need(tSYMBOL)) {
-        *name = gAtoms.add("__unknown__");
+        *name = cc_.atom("__unknown__");
         return false;
     }
     *name = current_token()->atom;
@@ -2244,16 +2510,16 @@ Lexer::needsymbol(sp::Atom** name)
 }
 
 void Lexer::AddMacro(const char* pattern, const char* subst) {
-    auto atom = gAtoms.add(pattern);
+    auto atom = cc_.atom(pattern);
     auto macro = std::make_shared<MacroEntry>();
     macro->pattern = atom;
-    macro->substitute = subst;
+    macro->substitute = cc_.atom(subst);
     macro->deprecated = false;
 
     macros_[atom] = std::move(macro);
 }
 
-std::shared_ptr<Lexer::MacroEntry> Lexer::FindMacro(sp::Atom* atom) {
+std::shared_ptr<Lexer::MacroEntry> Lexer::FindMacro(Atom* atom) {
     auto p = macros_.find(atom);
     if (p == macros_.end())
         return nullptr;
@@ -2261,51 +2527,13 @@ std::shared_ptr<Lexer::MacroEntry> Lexer::FindMacro(sp::Atom* atom) {
     return p->second;
 }
 
-bool Lexer::DeleteMacro(sp::Atom* atom) {
+bool Lexer::DeleteMacro(Atom* atom) {
     auto p = macros_.find(atom);
     if (p == macros_.end())
         return false;
 
     macros_.erase(p);
     return true;
-}
-
-void
-declare_handle_intrinsics()
-{
-    // Must not have an existing Handle methodmap.
-    sp::Atom* handle_atom = gAtoms.add("Handle");
-    if (methodmap_find_by_name(handle_atom)) {
-        error(156);
-        return;
-    }
-
-    methodmap_t* map = methodmap_add(nullptr, Layout_MethodMap, handle_atom);
-    map->nullable = true;
-
-    auto& cc = CompileContext::get();
-    declare_methodmap_symbol(cc, map);
-
-    auto atom = gAtoms.add("CloseHandle");
-    if (auto sym = FindSymbol(cc.globals(), atom)) {
-        auto dtor = new methodmap_method_t(map);
-        dtor->target = sym;
-        dtor->name = gAtoms.add("~Handle");
-        map->dtor = dtor;
-        map->methods.emplace(dtor->name, dtor);
-
-        auto close = new methodmap_method_t(map);
-        close->target = sym;
-        close->name = gAtoms.add("Close");
-        map->methods.emplace(close->name, close);
-    }
-
-    map->is_bound = true;
-}
-
-DefaultArg::~DefaultArg()
-{
-    delete array;
 }
 
 bool
@@ -2316,11 +2544,11 @@ Lexer::NeedSemicolon()
     return state_.need_semicolon;
 }
 
-void Lexer::EnterFile(std::shared_ptr<SourceFile>&& sf) {
+void Lexer::EnterFile(std::shared_ptr<SourceFile>&& sf, const token_pos_t& from) {
     auto& cc = CompileContext::get();
 
     state_.inpf = std::move(sf);
-    state_.inpf_loc = cc_.sources()->GetLocationRangeEntryForFile(state_.inpf);
+    state_.loc_range = cc_.sources()->EnterFile(state_.inpf, from);
     state_.need_semicolon = cc.options()->need_semicolon;
     state_.require_newdecls = cc.options()->require_newdecls;
     state_.fline = 1;
@@ -2330,6 +2558,9 @@ void Lexer::EnterFile(std::shared_ptr<SourceFile>&& sf) {
     state_.pos = state_.start;
     state_.line_start = state_.pos;
     SkipUtf8Bom();
+    SetFileDefines(state_.inpf);
+
+    state_.inpf->set_included();
 
     tokens_on_line_ = 0;
 }
@@ -2375,33 +2606,38 @@ cell Lexer::get_utf8_char() {
 }
 
 void Lexer::LexStringContinuation() {
+    ke::SaveAndSet<bool> stop_recursion(&in_string_continuation_, true);
+
+    if (!peek(tELLIPS))
+        return;
+
     auto initial = std::move(*current_token());
     assert(initial.id == tSTRING);
 
-    ke::SaveAndSet<bool> stop_recursion(&in_string_continuation_, true);
-
+    std::string data = initial.data();
     while (match(tELLIPS)) {
         if (match(tCHAR_LITERAL)) {
-            initial.data.push_back(current_token()->value);
+            data.push_back(current_token()->value());
             continue;
         }
         if (!need(tSTRING)) {
             lexpush();
             break;
         }
-        initial.data += current_token()->data;
+        data += current_token()->data();
     }
 
     *current_token() = std::move(initial);
+    current_token()->atom = cc_.atom(data);
 }
 
-bool Lexer::HasMacro(sp::Atom* atom) {
+bool Lexer::HasMacro(Atom* atom) {
     return !!FindMacro(atom);
 }
 
 void Lexer::LexDefinedKeyword() {
     auto initial = *current_token();
-    sp::Atom* symbol = nullptr;
+    Atom* symbol = nullptr;
     {
         ke::SaveAndSet<bool> stop_recursion(&allow_substitutions_, false);
         ke::SaveAndSet<token_buffer_t*> switch_buffers(&token_buffer_, &preproc_buffer_);
@@ -2420,7 +2656,7 @@ void Lexer::LexDefinedKeyword() {
     }
 
     initial.id = tNUMBER;
-    initial.value = HasMacro(symbol) ? 1 : 0;
+    initial.numeric_value = HasMacro(symbol) ? 1 : 0;
     *current_token() = initial;
 }
 
@@ -2428,6 +2664,8 @@ bool Lexer::EnterMacro(std::shared_ptr<MacroEntry> macro) {
     assert(allow_substitutions_);
 
     ke::SaveAndSet<bool> no_eof(&allow_end_of_file_, false);
+
+    auto expansion_pos = current_token()->start;
 
     if (macros_in_use_.count(macro.get()))
         return false;
@@ -2457,26 +2695,34 @@ bool Lexer::EnterMacro(std::shared_ptr<MacroEntry> macro) {
 
     PushLexerState();
 
+    auto& prev_state = prev_state_.back();
+
+    Atom* text = nullptr;
     if (macro->args) {
-        state_.pattern = PerformMacroSubstitution(macro.get(), macro_args);
-        state_.start = reinterpret_cast<const unsigned char*>(state_.pattern.c_str());
-        state_.end = state_.start + state_.pattern.size();
+        // Atomization is important here since it keeps the macro text alive
+        // during lexing, since we do not pre-lex its tokens.
+        //
+        // We used to not atomize here, in which case it was stored on the
+        // lexer state.
+        text = cc_.atom(PerformMacroSubstitution(macro.get(), macro_args));
     } else {
-        state_.start = reinterpret_cast<const unsigned char*>(macro->substitute.c_str());
-        state_.end = state_.start + macro->substitute.size();
+        text = macro->substitute;
     }
+    state_.start = reinterpret_cast<const unsigned char*>(text->chars());
+    state_.end = state_.start + text->length();
     state_.line_start = state_.start;
     state_.pos = state_.start;
     state_.macro = macro;
-    state_.inpf = prev_state_.back().inpf;
-    state_.fline = prev_state_.back().fline;
-    state_.tokline = prev_state_.back().tokline;
+    state_.inpf = prev_state.inpf;
+    state_.fline = prev_state.fline;
+    state_.tokline = prev_state.tokline;
+    state_.loc_range = cc_.sources()->EnterMacro(macro->pos, expansion_pos, text);
 
     // Save any tokens we peeked ahead.
-    state_.token_buffer = token_buffer_;
+    prev_state.token_buffer = token_buffer_;
     while (token_buffer_->depth > 0) {
         lexpop();
-        state_.saved_tokens.emplace_back(std::move(*current_token()));
+        prev_state.saved_tokens.emplace_back(std::move(*current_token()));
     }
 
     macros_in_use_.emplace(macro.get());
@@ -2490,10 +2736,17 @@ std::string Lexer::SkimMacroArgument() {
 
     const unsigned char* start = nullptr;
     int nparens = 0;
+    char closer = 0;
     while (freading()) {
         char c = peek();
         if (c == '\0')
             break;
+        if (closer) {
+            if (c == closer)
+                closer = 0;
+            advance();
+            continue;
+        }
         if (c == '/' && peek2() == '/') {
             AddText(&text, &start, char_stream(), ' ');
             HandleSingleLineComment();
@@ -2518,6 +2771,8 @@ std::string Lexer::SkimMacroArgument() {
             if (nparens == 0)
                 break;
             nparens--;
+        } else if (c == '"') {
+            closer = c;
         } else if (c == ',' && !nparens) {
             break;
         }
@@ -2538,25 +2793,39 @@ std::string Lexer::PerformMacroSubstitution(MacroEntry* macro,
     std::string out;
 
     size_t last_start = 0;
+    const auto& substitute = macro->substitute->str();
     for (const auto& pos : macro->arg_positions) {
         assert(pos >= last_start);
-        assert(macro->substitute[pos] == '%');
-        assert(IsDigit(macro->substitute[pos + 1]));
+        assert(substitute[pos] == '%');
+        assert(IsDigit(substitute[pos + 1]));
 
-        out += macro->substitute.substr(last_start, pos - last_start);
+        // Position where the last text run ends.
+        size_t last_end = pos;
+
+        // If #%n, chop the # from the text run.
+        bool stringize = false;
+        if (pos > 0 && substitute[pos - 1] == '#') {
+            last_end--;
+            stringize = true;
+        }
+
+        out += substitute.substr(last_start, last_end - last_start);
         last_start = pos + 2;
 
-        char arg_pos = macro->substitute[pos + 1] - '0';
+        char arg_pos = substitute[pos + 1] - '0';
         auto iter = args.find(arg_pos);
         if (iter == args.end()) {
-            out.push_back(macro->substitute[pos]);
-            out.push_back(macro->substitute[pos + 1]);
+            out.push_back(substitute[pos]);
+            out.push_back(substitute[pos + 1]);
             continue;
         }
-        out += iter->second;
+        if (stringize)
+            out += '"' + iter->second + '"';
+        else
+            out += iter->second;
     }
 
-    out += macro->substitute.substr(last_start);
+    out += substitute.substr(last_start);
     return out;
 }
 
@@ -2564,3 +2833,14 @@ void Lexer::SkipUtf8Bom() {
     if (state_.pos[0] == 0xef && state_.pos[1] == 0xbb && state_.pos[2] == 0xbf)
         state_.pos += 3;
 }
+
+bool Lexer::IsSameSourceFile(const token_pos_t& a, const token_pos_t& b) {
+    // Almost always, we'll be looking at the most recent location. peek_same_line
+    // is extremely hot so keep this fast-path fast.
+    if (state_.loc_range.owns(a) && state_.loc_range.owns(b))
+        return true;
+    return cc_.sources()->IsSameSourceFile(a, b);
+}
+
+} // namespace cc
+} // namespace sp

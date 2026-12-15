@@ -1,23 +1,9 @@
 // vim: set ts=8 sts=4 sw=4 tw=99 et:
 //
-//  Copyright (c) AlliedModders LLC 2021
-//  Copyright (c) ITB CompuPhase, 1997-2006
+// SPDX-License-Identifier: BSD-3-Clause
 //
-//  This software is provided "as-is", without any express or implied warranty.
-//  In no event will the authors be held liable for any damages arising from
-//  the use of this software.
-//
-//  Permission is granted to anyone to use this software for any purpose,
-//  including commercial applications, and to alter it and redistribute it
-//  freely, subject to the following restrictions:
-//
-//  1.  The origin of this software must not be misrepresented; you must not
-//      claim that you wrote the original software. If you use this software in
-//      a product, an acknowledgment in the product documentation would be
-//      appreciated but is not required.
-//  2.  Altered source versions must be plainly marked as such, and must not be
-//      misrepresented as being the original software.
-//  3.  This notice may not be removed or altered from any source distribution.
+// Copyright (c) 2021-2026 AlliedModders LLC
+// Copyright (c) ITB CompuPhase, 1997-2006
 
 #include "compile-context.h"
 
@@ -25,9 +11,13 @@
 
 #include "compile-options.h"
 #include "errors.h"
-#include "scvars.h"
+#include "scopes.h"
 #include "source-manager.h"
 #include "symbols.h"
+#include "types.h"
+
+namespace sp {
+namespace cc {
 
 CompileContext* CompileContext::sInstance = nullptr;
 
@@ -41,6 +31,8 @@ CompileContext::CompileContext()
     reports_ = std::make_unique<ReportManager>(*this);
     options_ = std::make_unique<CompileOptions>();
     sources_ = std::make_unique<SourceManager>(*this);
+    types_ = std::make_unique<TypeManager>(*this);
+    types_->init();
 }
 
 CompileContext::~CompileContext()
@@ -60,19 +52,18 @@ CompileContext::InitLexer()
     lexer_ = std::make_shared<Lexer>(*this);
 }
 
-DefaultArrayData* CompileContext::NewDefaultArrayData() {
-    default_array_data_objects_.emplace_front();
-    return &default_array_data_objects_.front();
+SymbolTable* CompileContext::NewSymbolTable() {
+    symbol_tables_.emplace_front();
+    SymbolTable* table = &symbol_tables_.front();
+    table->init();
+    return table;
 }
 
-tr::vector<tr::string>* CompileContext::NewDebugStringList() {
-    debug_strings_.emplace_front();
-    return &debug_strings_.front();
-}
-
-tr::unordered_map<sp::Atom*, symbol*>* CompileContext::NewSymbolMap() {
-    symbol_maps_.emplace_front();
-    return &symbol_maps_.front();
+TypeTable* CompileContext::NewTypeTable() {
+    type_tables_.emplace_front();
+    TypeTable* table = &type_tables_.front();
+    table->init();
+    return table;
 }
 
 void CompileContext::TrackMalloc(size_t bytes) {
@@ -98,3 +89,6 @@ void NativeAllocator::Free(void* p, size_t n) {
         cc->TrackFree(n);
     free(p);
 }
+
+} // namespace cc
+} // namespace sp

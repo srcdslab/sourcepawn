@@ -1,0 +1,1 @@
+error 489: closures that capture variables cannot be converted to legacy function types
